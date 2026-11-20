@@ -38,12 +38,16 @@ pub use handle::NodeHandle;
 pub use output::{AttachReceiveError, DurableOutput, LiveOutputSource, ReadOnlyAttach};
 pub(crate) use output::{bounded_log_text, DeliveryStateAcknowledgement};
 use output::{DurableEventSender, durable_event_channel, durable_output_event};
+#[cfg(test)]
+pub(crate) use response::render_agent_prompt_with_schema;
+pub(crate) use response::review::payload_has_findings as payload_has_review_verdict;
+pub(crate) use response::review::required_output_tokens as review_required_output_tokens;
+
 pub use response::{render_agent_prompt, NodeResponseContract};
 pub(crate) use response::ProviderSchemaDialect;
 pub(crate) use response::{
-    AgentResponse, AgentResponseState, ResponseDelivery, render_agent_prompt_with_schema,
-    resolve_agent_response_with_delivery, resolve_agent_response_with_dialect,
-    resolve_agent_response_with_schema,
+    AgentResponse, AgentResponseState, ResponseDelivery, resolve_agent_response_with_delivery,
+    resolve_agent_response_with_dialect, resolve_agent_response_with_schema,
 };
 pub(crate) use remote::{RemoteNodeHandleBridge, remote_node_handle};
 
@@ -246,12 +250,14 @@ impl DriverInvocation {
         &self,
         delivery: ResponseDelivery,
     ) -> Result<String, NodeRunnerError> {
-        let prompt = response::render_agent_prompt_with_delivery(
-            self.agent_instructions()?,
-            &self.node.input,
-            &self.response,
-            delivery,
-        )?;
+        let prompt =
+            response::render_agent_prompt_with_delivery(response::AgentMessagePromptRequest {
+                instructions: self.agent_instructions()?,
+                input: &self.node.input,
+                response: &self.response,
+                delivery,
+                max_output_tokens: self.output_budget(),
+            })?;
         Ok(self.with_host_context(prompt))
     }
 
@@ -259,12 +265,14 @@ impl DriverInvocation {
         &self,
         dialect: ProviderSchemaDialect,
     ) -> Result<String, NodeRunnerError> {
-        let prompt = render_agent_prompt_with_schema(
-            self.agent_instructions()?,
-            &self.node.input,
-            &self.response,
-            dialect,
-        )?;
+        let prompt =
+            response::render_agent_prompt_with_schema_and_budget(response::AgentPromptRequest {
+                instructions: self.agent_instructions()?,
+                input: &self.node.input,
+                response: &self.response,
+                dialect,
+                max_output_tokens: self.output_budget(),
+            })?;
         Ok(self.with_host_context(prompt))
     }
 
@@ -272,6 +280,12 @@ impl DriverInvocation {
         let prefix = "Runtime-owned execution context:\n";
         let body = prompt.strip_prefix(prefix).unwrap_or(&prompt);
         format!("{prefix}{context}\n\n{body}")
+    }
+
+    /// The lane's effective output budget, sized for a bounded review verdict when applicable.
+    fn output_budget(&self) -> Option<u32> {
+        self.response
+            .effective_max_output_tokens(self.node.binding.max_tokens())
     }
 
     fn with_host_context(&self, prompt: String) -> String {
@@ -884,9 +898,9 @@ async fn execute(
     let driver_result = runtime.driver.run(driver_invocation, control).await;
     match driver_result {
         Ok(outcome) => {
-            if response.validate_outcome(&outcome).is_err() {
+            if let Err(error) = response.validate_outcome(&outcome) {
                 lease.finish(false).await;
-                return Err(NodeRunnerError::Driver);
+                return Err(error);
             }
             lease.finish(true).await;
             Ok(NodeCompletion {

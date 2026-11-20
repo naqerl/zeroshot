@@ -236,6 +236,28 @@ fn validate_binding_kinds(
                 detail: error.to_string(),
             }
         })?;
+        if declaration
+            .contract
+            .verifier
+            .as_ref()
+            .is_some_and(|verifier| {
+                crate::native_v2_runner::payload_has_review_verdict(&verifier.diagnostic)
+            })
+            && let NodeRuntimeBinding::Agent {
+                max_tokens: Some(declared),
+                ..
+            } = binding
+            && *declared < crate::native_v2_runner::review_required_output_tokens()
+        {
+            let required = crate::native_v2_runner::review_required_output_tokens();
+            return Err(NativeV2AdmissionError::InvalidRuntimeBinding {
+                node: declaration.name.clone(),
+                detail: format!(
+                    "bounded review node needs an output budget of at least {required} tokens; \
+                     maxTokens is {declared}"
+                ),
+            });
+        }
         if matches!(binding, NodeRuntimeBinding::Script { .. })
             && declaration.instructions.is_some()
         {

@@ -10,6 +10,8 @@ use super::{DriverControl, LiveOutput, LiveOutputStream, NodeRunnerError};
 
 #[path = "response/guidance.rs"]
 mod guidance;
+#[path = "response/review.rs"]
+pub(crate) mod review;
 
 const MAX_RESPONSE_ERROR_BYTES: usize = 8 * 1024;
 const MAX_OUTPUT_CORRECTIONS: usize = 2;
@@ -78,8 +80,10 @@ impl NodeResponseContract {
                 signals,
                 diagnostic,
             } => {
+                let bounded_review = review::payload_has_findings(diagnostic);
                 let signal_properties = signals
                     .iter()
+                    .filter(|(name, _)| !is_optional_signal(name, bounded_review))
                     .map(|(name, labels)| {
                         (
                             name.as_str().to_owned(),
@@ -87,9 +91,16 @@ impl NodeResponseContract {
                         )
                     })
                     .collect::<BTreeMap<_, _>>();
-                closed_object_schema(
+                let mut diagnostic_schema = payload_schema(diagnostic, dialect);
+                if bounded_review {
+                    review::annotate_schema(
+                        &mut diagnostic_schema,
+                        dialect == ProviderSchemaDialect::Standard,
+                    );
+                }
+                let mut schema = closed_object_schema(
                     BTreeMap::from([
-                        ("diagnostic".to_owned(), payload_schema(diagnostic, dialect)),
+                        ("diagnostic".to_owned(), diagnostic_schema),
                         ("output".to_owned(), payload_schema(output, dialect)),
                         (
                             "signals".to_owned(),
@@ -97,6 +108,7 @@ impl NodeResponseContract {
                                 signal_properties,
                                 signals
                                     .keys()
+                                    .filter(|name| !is_optional_signal(name, bounded_review))
                                     .map(|name| name.as_str().to_owned())
                                     .collect(),
                             ),
@@ -107,8 +119,101 @@ impl NodeResponseContract {
                         "output".to_owned(),
                         "signals".to_owned(),
                     ],
-                )
+                );
+                if bounded_review {
+                    if let Some(object) = schema.as_object_mut() {
+                        object.insert(
+                            "description".to_owned(),
+                            Value::String(review::schema_description()),
+                        );
+                    }
+                }
+                schema
             }
+        }
+    }
+
+    pub(crate) fn is_bounded_review(&self) -> bool {
+        matches!(
+            self,
+            Self::Verifier { diagnostic, .. } if review::payload_has_findings(diagnostic)
+        )
+    }
+
+    /// A valid verifier outcome carrying a `truncated` signal, used when the provider stopped at
+    /// its output limit. The graph routes that signal to its own failure reason, so truncation is
+    /// never mistaken for an unreadable verdict or a genuine rejection.
+    pub(crate) fn truncated_outcome(&self, message: &str) -> Option<WorkerOutcome> {
+        let Self::Verifier {
+            output,
+            signals,
+            diagnostic,
+        } = self
+        else {
+            return None;
+        };
+        if !signals
+            .keys()
+            .any(|name| name.as_str() == review::TRUNCATED_FIELD)
+        {
+            return None;
+        }
+        let mut actual = BTreeMap::new();
+        for (name, labels) in signals {
+            let label = if name.as_str() == review::TRUNCATED_FIELD {
+                "true"
+            } else if name.as_str() == review::VERDICT_FIELD
+                && labels
+                    .values()
+                    .iter()
+                    .any(|label| label.as_str() == "rejected")
+            {
+                "rejected"
+            } else {
+                labels.values().first()?.as_str()
+            };
+            actual.insert(name.clone(), EnumLabel::new(label).ok()?);
+        }
+        let mut output = if matches!(output, PayloadType::Null) {
+            // A null contract would report the truncation itself as `output: null`.
+            Value::Object(serde_json::Map::new())
+        } else {
+            review::default_payload_value(output)
+        };
+        if let Value::Object(object) = &mut output {
+            for (field, value) in [
+                (
+                    "title",
+                    "Review verdict truncated; the reviewed head is preserved",
+                ),
+                ("description", message),
+            ] {
+                if object.contains_key(field) {
+                    object.insert(field.to_owned(), Value::String(value.to_owned()));
+                }
+            }
+        }
+        let message = if message.starts_with(review::TRUNCATION_OUTCOME_PREFIX) {
+            message.to_owned()
+        } else {
+            format!("{}{message}", review::TRUNCATION_OUTCOME_PREFIX)
+        };
+        Some(WorkerOutcome::Verifier {
+            output,
+            signals: actual,
+            diagnostic: review::diagnostic_with_message(diagnostic, &message),
+            artifacts: Vec::new(),
+        })
+    }
+
+    /// The effective output budget for a verifier carrying a bounded review verdict: the
+    /// configured provider limit, or the schema-derived bound when none is declared.
+    pub(crate) fn effective_max_output_tokens(&self, declared: Option<u32>) -> Option<u32> {
+        match self {
+            Self::Verifier { diagnostic, .. } if review::payload_has_findings(diagnostic) => {
+                Some(review::output_token_budget(declared))
+            }
+            Self::Worker { .. } | Self::Verifier { .. } => declared,
         }
     }
 
@@ -118,7 +223,12 @@ impl NodeResponseContract {
         response: &str,
     ) -> Result<WorkerOutcome, NodeResponseError> {
         let value = serde_json::from_str(response).map_err(|error| {
-            NodeResponseError::new(format!("final response is not valid JSON: {error}"))
+            let message = format!("final response is not valid JSON: {error}");
+            if error.is_eof() {
+                NodeResponseError::new(message).mark_truncated()
+            } else {
+                NodeResponseError::new(message)
+            }
         })?;
         self.parse_agent_value(value)
     }
@@ -127,7 +237,7 @@ impl NodeResponseContract {
         &self,
         value: Value,
     ) -> Result<WorkerOutcome, NodeResponseError> {
-        let outcome = match self {
+        let mut outcome = match self {
             Self::Worker { .. } => WorkerOutcome::Verified {
                 output: value,
                 artifacts: Vec::new(),
@@ -152,6 +262,21 @@ impl NodeResponseContract {
             }
         };
         self.validate_agent_outcome(&outcome)?;
+        if let (
+            Self::Verifier {
+                diagnostic: expected_diagnostic,
+                ..
+            },
+            WorkerOutcome::Verifier {
+                diagnostic: actual_diagnostic,
+                ..
+            },
+        ) = (self, &mut outcome)
+            && review::payload_has_findings(expected_diagnostic)
+        {
+            review::merge_findings_into_message(actual_diagnostic, "diagnostic")
+                .map_err(NodeResponseError::new)?;
+        }
         Ok(outcome)
     }
 
@@ -205,8 +330,41 @@ impl NodeResponseContract {
         if matches!(outcome, WorkerOutcome::Error { .. }) {
             return Ok(());
         }
-        self.validate_agent_outcome(outcome)
-            .map_err(|_| NodeRunnerError::Driver)
+        if self.is_synthesized_truncation(outcome) {
+            return Ok(());
+        }
+        self.validate_agent_outcome(outcome).map_err(|error| {
+            NodeRunnerError::DriverDetail(format!("final output rejected: {error}"))
+        })
+    }
+
+    /// The runtime owns one synthesized outcome that deliberately substitutes an empty output for
+    /// a null-contract reviewer. It is the only outcome exempt from provider-shape revalidation.
+    fn is_synthesized_truncation(&self, outcome: &WorkerOutcome) -> bool {
+        let (
+            Self::Verifier {
+                diagnostic: expected,
+                ..
+            },
+            WorkerOutcome::Verifier {
+                output,
+                signals,
+                diagnostic,
+                ..
+            },
+        ) = (self, outcome)
+        else {
+            return false;
+        };
+        !output.is_null()
+            && review::payload_has_findings(expected)
+            && signals.iter().any(|(name, label)| {
+                name.as_str() == review::TRUNCATED_FIELD && label.as_str() == "true"
+            })
+            && diagnostic
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|message| message.starts_with(review::TRUNCATION_OUTCOME_PREFIX))
     }
 
     fn validate_agent_outcome(&self, outcome: &WorkerOutcome) -> Result<(), NodeResponseError> {
@@ -233,7 +391,19 @@ impl NodeResponseContract {
                 expected_diagnostic
                     .validate_value(diagnostic)
                     .map_err(|error| NodeResponseError::new(format!("diagnostic {error}")))?;
-                validate_signals(expected_signals, signals)
+                let bounded_review = review::payload_has_findings(expected_diagnostic);
+                if bounded_review {
+                    // Only the compact verdict contract owns the shape caps. Specialist review
+                    // templates also publish `findings` as ordinary output, and their complete
+                    // finding list must survive.
+                    review::validate_review_value("diagnostic", diagnostic)
+                        .map_err(NodeResponseError::new)?;
+                    if review::payload_has_findings(expected_output) {
+                        review::validate_review_value("output", output)
+                            .map_err(NodeResponseError::new)?;
+                    }
+                }
+                validate_signals(expected_signals, signals, bounded_review)
             }
             _ => Err(NodeResponseError::new(
                 "final response does not match the node role".to_owned(),
@@ -243,19 +413,64 @@ impl NodeResponseContract {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct NodeResponseError(Box<str>);
+pub(crate) struct NodeResponseError {
+    message: Box<str>,
+    truncated: bool,
+    rejected: Option<Box<str>>,
+}
 
 impl NodeResponseError {
     /// Complete transient diagnostic, for credential redaction before public truncation.
     pub(crate) fn diagnostic(&self) -> &str {
-        &self.0
+        &self.message
+    }
+
+    /// True only when the provider reply itself ended before its JSON document completed.
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Bounded excerpt of the rejected provider reply, retained for the exhausted review
+    /// receipt without exposing an unbounded body.
+    pub(crate) fn rejected(&self) -> Option<&str> {
+        self.rejected.as_deref()
     }
 
     fn new(message: String) -> Self {
         // Keep original text transiently until the provider can redact credentials. Display
         // bounds correction prompts; public diagnostics are bounded only after redaction.
-        Self(message.into_boxed_str())
+        Self {
+            message: message.into_boxed_str(),
+            truncated: false,
+            rejected: None,
+        }
     }
+
+    fn with_rejected(mut self, response: &str) -> Self {
+        self.rejected = Some(bounded_response_excerpt(response).into_boxed_str());
+        self
+    }
+
+    fn mark_truncated(mut self) -> Self {
+        self.truncated = true;
+        self
+    }
+}
+
+fn bounded_response_excerpt(response: &str) -> String {
+    const MAX_REJECTED_RESPONSE_CHARS: usize = 1_024;
+    let mut excerpt = String::new();
+    for character in response.chars().take(MAX_REJECTED_RESPONSE_CHARS) {
+        excerpt.push(if character.is_control() {
+            ' '
+        } else {
+            character
+        });
+    }
+    if response.chars().count() > MAX_REJECTED_RESPONSE_CHARS {
+        excerpt.push_str("...");
+    }
+    excerpt
 }
 
 pub(crate) enum AgentResponse {
@@ -271,23 +486,60 @@ impl AgentResponse {
         match self {
             Self::Correction { diagnostic, .. } => Some(NodeRunnerError::DriverDetail(format!(
                 "final output rejected: {}",
-                diagnostic.0
+                diagnostic.diagnostic()
             ))),
             Self::Complete(_) => None,
         }
     }
 }
 
+struct ReviewState {
+    contract: NodeResponseContract,
+    head_revision: Option<String>,
+    reduced_input: String,
+    corrections: Vec<String>,
+}
+
 pub(crate) struct AgentResponseState {
     prompt: String,
     corrections: usize,
+    review: Option<ReviewState>,
 }
 
 impl AgentResponseState {
-    pub(crate) fn new(prompt: String) -> Self {
+    /// Builds response state that also owns the bounded review retry ladder and its receipt.
+    pub(crate) fn new_for(invocation: &super::DriverInvocation, prompt: String) -> Self {
         Self {
             prompt,
             corrections: 0,
+            review: invocation
+                .response
+                .is_bounded_review()
+                .then(|| ReviewState {
+                    contract: invocation.response.clone(),
+                    head_revision: review::head_revision(&invocation.node.input),
+                    reduced_input: review::reduced_input_json(&invocation.node.input),
+                    corrections: Vec::new(),
+                }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_review(
+        contract: NodeResponseContract,
+        head_revision: Option<String>,
+        input: &Value,
+        prompt: String,
+    ) -> Self {
+        Self {
+            prompt,
+            corrections: 0,
+            review: Some(ReviewState {
+                contract,
+                head_revision,
+                reduced_input: review::reduced_input_json(input),
+                corrections: Vec::new(),
+            }),
         }
     }
 
@@ -311,22 +563,101 @@ impl AgentResponseState {
     ) -> Result<Option<WorkerOutcome>, NodeRunnerError> {
         match response {
             AgentResponse::Complete(outcome) => Ok(Some(outcome)),
-            AgentResponse::Correction { .. } if self.corrections_exhausted() => {
+            AgentResponse::Correction { diagnostic, .. } if self.corrections_exhausted() => {
+                if let Some(review) = &self.review {
+                    let (reason, detail) = review_rejection(&diagnostic);
+                    let mut details = review.corrections.clone();
+                    details.push(detail);
+                    if reason == review::TRUNCATION_REASON {
+                        let receipt = review::truncation_receipt(
+                            &json!({review::HEAD_REVISION_FIELD: review.head_revision}),
+                            reason,
+                            1 + MAX_OUTPUT_CORRECTIONS,
+                            &details,
+                        );
+                        control
+                            .emit(LiveOutput::new(
+                                LiveOutputStream::Output,
+                                format!("review_receipt {receipt}"),
+                            )?)
+                            .await?;
+                        if let Some(outcome) = review.contract.truncated_outcome(&format!(
+                            "{reason}: the review verdict stayed unreadable after {} named attempts; \
+                             the delivered head is kept for a follow-up",
+                            1 + MAX_OUTPUT_CORRECTIONS
+                        )) {
+                            return Ok(Some(outcome));
+                        }
+                    }
+                }
                 control
                     .emit(LiveOutput::new(
                         LiveOutputStream::System,
-                        format!("{provider} final output remained malformed after two corrections"),
+                        format!(
+                            "{provider} final output remained malformed after two corrections: {}",
+                            diagnostic.diagnostic()
+                        ),
                     )?)
                     .await?;
                 Ok(Some(WorkerOutcome::malformed()))
             }
-            AgentResponse::Correction { prompt, .. } => {
+            AgentResponse::Correction { prompt, diagnostic } => {
                 self.corrections += 1;
-                self.prompt = prompt;
+                if let Some(review) = &mut self.review {
+                    let attempt = review::attempt_after(self.corrections);
+                    let (reason, detail) = review_rejection(&diagnostic);
+                    review.corrections.push(detail);
+                    control
+                        .emit(LiveOutput::new(
+                            LiveOutputStream::System,
+                            review_attempt_notice(provider, self.corrections, attempt, reason),
+                        )?)
+                        .await?;
+                    self.prompt = match attempt {
+                        review::ReviewAttempt::VerdictOnly => {
+                            review::verdict_only_prompt(&review.contract, &diagnostic, attempt)
+                        }
+                        review::ReviewAttempt::FullInput | review::ReviewAttempt::ReducedInput => {
+                            format!(
+                                "Review attempt ({}) with reduced input: answer only with the bounded \
+                             verdict object. Never quote a diff, log, or file body.\nInput \
+                             summary:\n{}\n{prompt}",
+                                attempt.label(),
+                                review.reduced_input
+                            )
+                        }
+                    };
+                } else {
+                    self.prompt = prompt;
+                }
                 Ok(None)
             }
         }
     }
+}
+
+fn review_attempt_notice(
+    provider: &str,
+    corrections: usize,
+    attempt: review::ReviewAttempt,
+    reason: &str,
+) -> String {
+    format!(
+        "{provider} review attempt {} of {} ({}) after {reason}",
+        corrections + 1,
+        1 + MAX_OUTPUT_CORRECTIONS,
+        attempt.label()
+    )
+}
+
+/// One rejection detail shared by the correction prompt and the exhausted-run receipt.
+fn review_rejection(diagnostic: &NodeResponseError) -> (&'static str, String) {
+    let reason = if diagnostic.is_truncated() {
+        review::TRUNCATION_REASON
+    } else {
+        review::failure_reason(diagnostic.diagnostic())
+    };
+    (reason, review::correction_detail(reason, diagnostic))
 }
 
 #[cfg(test)]
@@ -420,6 +751,10 @@ fn resolve_agent_response_rendering(
     Ok(match parsed {
         Ok(outcome) => AgentResponse::Complete(outcome),
         Err(error) => {
+            let mut error = error.with_rejected(response);
+            if fault == Some(EnvelopeFault::Unterminated) {
+                error = error.mark_truncated();
+            }
             let prompt = match correction {
                 CorrectionRendering::Contract(delivery, _) => {
                     render_agent_correction(contract, &error, fault, delivery)?
@@ -613,14 +948,14 @@ struct ProviderResponseEnvelope {
 
 impl fmt::Display for NodeResponseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.len() <= MAX_RESPONSE_ERROR_BYTES {
-            return formatter.write_str(&self.0);
+        if self.message.len() <= MAX_RESPONSE_ERROR_BYTES {
+            return formatter.write_str(&self.message);
         }
         let mut end = MAX_RESPONSE_ERROR_BYTES.saturating_sub(3);
-        while !self.0.is_char_boundary(end) {
+        while !self.message.is_char_boundary(end) {
             end -= 1;
         }
-        formatter.write_str(&self.0[..end])?;
+        formatter.write_str(&self.message[..end])?;
         formatter.write_str("...")
     }
 }
@@ -633,12 +968,19 @@ struct VerifierResponse {
     diagnostic: Value,
 }
 
+/// The runtime may add a `truncated` signal to review verifiers without making every ordinary
+/// verdict carry it. A missing signal is false; a present one still has to use a declared label.
+fn is_optional_signal(name: &FieldName, bounded_review: bool) -> bool {
+    bounded_review && name.as_str() == review::TRUNCATED_FIELD
+}
+
 fn validate_signals(
     expected: &BTreeMap<FieldName, NonEmptyEnumSet>,
     actual: &BTreeMap<FieldName, EnumLabel>,
+    bounded_review: bool,
 ) -> Result<(), NodeResponseError> {
     for name in expected.keys() {
-        if !actual.contains_key(name) {
+        if !actual.contains_key(name) && !is_optional_signal(name, bounded_review) {
             return Err(NodeResponseError::new(format!(
                 "signals is missing required field {}",
                 name.as_str()
@@ -813,30 +1155,75 @@ fn closed_object_schema(properties: BTreeMap<String, Value>, required: Vec<Strin
     })
 }
 
-/// Renders a provider-neutral node turn contract for the shared workspace.
+fn review_guidance(response: &NodeResponseContract, declared: Option<u32>) -> String {
+    match response {
+        NodeResponseContract::Verifier { diagnostic, .. }
+            if review::payload_has_findings(diagnostic) =>
+        {
+            let budget = response
+                .effective_max_output_tokens(declared)
+                .unwrap_or(review::REVIEW_OUTPUT_TOKEN_BUDGET);
+            review::guidance(diagnostic, budget)
+        }
+        NodeResponseContract::Worker { .. } | NodeResponseContract::Verifier { .. } => {
+            String::new()
+        }
+    }
+}
+
+/// Renders one provider-neutral message-delivery turn for a graph node.
 pub fn render_agent_prompt(
     instructions: &NodeInstructions,
     input: &Value,
     response: &NodeResponseContract,
 ) -> Result<String, NodeRunnerError> {
-    render_agent_prompt_with_delivery(instructions, input, response, ResponseDelivery::Message)
+    render_agent_prompt_with_delivery(AgentMessagePromptRequest {
+        instructions,
+        input,
+        response,
+        delivery: ResponseDelivery::Message,
+        max_output_tokens: None,
+    })
+}
+
+pub(crate) struct AgentMessagePromptRequest<'a> {
+    pub(crate) instructions: &'a NodeInstructions,
+    pub(crate) input: &'a Value,
+    pub(crate) response: &'a NodeResponseContract,
+    pub(crate) delivery: ResponseDelivery,
+    pub(crate) max_output_tokens: Option<u32>,
 }
 
 pub(crate) fn render_agent_prompt_with_delivery(
-    instructions: &NodeInstructions,
-    input: &Value,
-    response: &NodeResponseContract,
-    delivery: ResponseDelivery,
+    request: AgentMessagePromptRequest<'_>,
 ) -> Result<String, NodeRunnerError> {
+    let AgentMessagePromptRequest {
+        instructions,
+        input,
+        response,
+        delivery,
+        max_output_tokens,
+    } = request;
     let runtime_guidance = guidance::runtime_guidance(response);
+    let bounded_review = response.is_bounded_review();
+    let bounded = review::bound_input(input, bounded_review);
+    let review_guidance = format!(
+        "{}{}",
+        review_guidance(response, max_output_tokens),
+        if bounded_review {
+            review::input_guidance(bounded.summarized)
+        } else {
+            ""
+        }
+    );
     let instructions = instructions.as_str();
-    let input = serde_json::to_string(input).map_err(|_| NodeRunnerError::Driver)?;
+    let input = serde_json::to_string(&bounded.value).map_err(|_| NodeRunnerError::Driver)?;
     let response = serde_json::to_string(response).map_err(|_| NodeRunnerError::Driver)?;
     let delivery = delivery.instruction();
     Ok(format!(
         "Execute this graph node using the shared workspace.\n\
          Authored instructions:\n{instructions}\n\
-         {runtime_guidance}\
+         {runtime_guidance}{review_guidance}\
          Input JSON:\n{input}\n\
          Runtime-owned response contract:\n{response}\n\
          The response contract describes the required type; never return the contract itself. \
@@ -854,21 +1241,62 @@ pub(crate) fn render_agent_prompt_with_delivery(
 /// Lanes that have no native schema flag, such as Pi, carry the schema in the prompt itself. The
 /// contract object is deliberately omitted because its `kind` discriminator is runtime bookkeeping
 /// that providers otherwise copy into their final response.
+#[cfg(test)]
 pub(crate) fn render_agent_prompt_with_schema(
     instructions: &NodeInstructions,
     input: &Value,
     response: &NodeResponseContract,
     dialect: ProviderSchemaDialect,
 ) -> Result<String, NodeRunnerError> {
+    render_agent_prompt_with_schema_and_budget(AgentPromptRequest {
+        instructions,
+        input,
+        response,
+        dialect,
+        max_output_tokens: None,
+    })
+}
+
+/// Everything a schema prompt needs, including the lane's applied output limit.
+pub(crate) struct AgentPromptRequest<'a> {
+    pub(crate) instructions: &'a NodeInstructions,
+    pub(crate) input: &'a Value,
+    pub(crate) response: &'a NodeResponseContract,
+    pub(crate) dialect: ProviderSchemaDialect,
+    pub(crate) max_output_tokens: Option<u32>,
+}
+
+/// Budget-aware variant for lanes that apply a caller-declared output limit.
+pub(crate) fn render_agent_prompt_with_schema_and_budget(
+    request: AgentPromptRequest<'_>,
+) -> Result<String, NodeRunnerError> {
+    let AgentPromptRequest {
+        instructions,
+        input,
+        response,
+        dialect,
+        max_output_tokens,
+    } = request;
     let runtime_guidance = guidance::runtime_guidance(response);
+    let bounded_review = response.is_bounded_review();
+    let bounded = review::bound_input(input, bounded_review);
+    let review_guidance = format!(
+        "{}{}",
+        review_guidance(response, max_output_tokens),
+        if bounded_review {
+            review::input_guidance(bounded.summarized)
+        } else {
+            ""
+        }
+    );
     let instructions = instructions.as_str();
-    let input = serde_json::to_string(input).map_err(|_| NodeRunnerError::Driver)?;
+    let input = serde_json::to_string(&bounded.value).map_err(|_| NodeRunnerError::Driver)?;
     let response_schema = serde_json::to_string(&response.provider_schema(dialect))
         .map_err(|_| NodeRunnerError::Driver)?;
     Ok(format!(
         "Execute this graph node using the shared workspace.\n\
          Authored instructions:\n{instructions}\n\
-         {runtime_guidance}\
+         {runtime_guidance}{review_guidance}\
          Input JSON:\n{input}\n\
          Runtime-owned response schema:\n{response_schema}\n\
          The response schema describes the required JSON value; never return the schema itself. \

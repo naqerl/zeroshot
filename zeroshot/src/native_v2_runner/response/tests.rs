@@ -546,7 +546,7 @@ fn coverage_contract_verifier_response_errors_are_bounded_and_identify_signal_co
             .is_err()
     );
 
-    let missing = validate_signals(&contract_signals(&contract), &BTreeMap::new())
+    let missing = validate_signals(&contract_signals(&contract), &BTreeMap::new(), false)
         .err()
         .assert_value();
     assert!(
@@ -563,6 +563,7 @@ fn coverage_contract_verifier_response_errors_are_bounded_and_identify_signal_co
                 EnumLabel::new("unknown").assert_value(),
             ),
         ]),
+        false,
     )
     .err()
     .assert_value();
@@ -571,6 +572,353 @@ fn coverage_contract_verifier_response_errors_are_bounded_and_identify_signal_co
     let bounded = NodeResponseError::new("é".repeat(MAX_RESPONSE_ERROR_BYTES));
     assert!(bounded.to_string().len() <= MAX_RESPONSE_ERROR_BYTES);
     assert!(bounded.to_string().ends_with("..."));
+}
+
+fn review_verifier_contract() -> NodeResponseContract {
+    NodeResponseContract::Verifier {
+        output: PayloadType::Null,
+        signals: BTreeMap::from([(
+            FieldName::new("verdict").assert_value(),
+            NonEmptyEnumSet::new(vec![
+                EnumLabel::new("accepted").assert_value(),
+                EnumLabel::new("rejected").assert_value(),
+            ])
+            .assert_value(),
+        )]),
+        diagnostic: review_diagnostic(),
+    }
+}
+
+fn resolve_review_response(
+    contract: &NodeResponseContract,
+    response: &str,
+    dialect: ProviderSchemaDialect,
+) -> Result<AgentResponse, NodeRunnerError> {
+    resolve_agent_response_with_schema(contract, response, dialect, None)
+}
+
+fn review_diagnostic() -> PayloadType {
+    serde_json::from_value(json!({
+        "kind": "record",
+        "fields": {
+            "message": { "type": { "kind": "string" }, "required": true },
+            "verdict": { "type": { "kind": "string" }, "required": false },
+            "findings": {
+                "type": {
+                    "kind": "array",
+                    "items": {
+                        "kind": "record",
+                        "fields": {
+                            "summary": { "type": { "kind": "string" }, "required": true },
+                            "location": { "type": { "kind": "string" }, "required": false }
+                        }
+                    }
+                },
+                "required": false
+            }
+        }
+    }))
+    .assert_value()
+}
+
+fn review_response(findings: Value) -> String {
+    json!({"response": {
+        "output": null,
+        "signals": {"verdict": "rejected"},
+        "diagnostic": {"message": "repair the checkout flow", "findings": findings}
+    }})
+    .to_string()
+}
+
+fn finding(summary: String) -> Value {
+    json!({"summary": summary, "location": "src/checkout.rs:12"})
+}
+
+#[test]
+fn an_oversized_review_verdict_is_corrected_on_the_count_then_accepted() {
+    let contract = review_verifier_contract();
+    let twenty = review_response(Value::Array(
+        (0..20)
+            .map(|index| finding(format!("finding {index}")))
+            .collect(),
+    ));
+    let correction =
+        resolve_review_response(&contract, &twenty, ProviderSchemaDialect::Standard).assert_value();
+    let AgentResponse::Correction { prompt, diagnostic } = correction else {
+        panic!("a 20-finding verdict must request one correction");
+    };
+    assert!(diagnostic.to_string().contains("has 20 items"));
+    assert!(diagnostic.to_string().contains("maximum is 8 findings"));
+    assert!(prompt.contains("findings"));
+    assert!(prompt.contains("maximum is 8"));
+
+    let eight = review_response(Value::Array(
+        (0..8)
+            .map(|index| finding(format!("finding {index}")))
+            .collect(),
+    ));
+    assert!(matches!(
+        resolve_review_response(&contract, &eight, ProviderSchemaDialect::Standard).assert_value(),
+        AgentResponse::Complete(WorkerOutcome::Verifier { .. })
+    ));
+}
+
+#[test]
+fn an_overlong_review_field_is_rejected_by_name() {
+    let contract = review_verifier_contract();
+    let response = review_response(Value::Array(vec![finding("x".repeat(401))]));
+    let correction = resolve_review_response(&contract, &response, ProviderSchemaDialect::Standard)
+        .assert_value();
+    let AgentResponse::Correction { diagnostic, .. } = correction else {
+        panic!("an overlong summary must request a correction");
+    };
+    assert!(diagnostic.to_string().contains("findings[0].summary"));
+    assert!(diagnostic.to_string().contains("maximum is 400"));
+
+    let long_verdict = json!({"response": {
+        "output": null,
+        "signals": {"verdict": "rejected"},
+        "diagnostic": {"message": "repair", "verdict": "v".repeat(65)}
+    }})
+    .to_string();
+    let correction =
+        resolve_review_response(&contract, &long_verdict, ProviderSchemaDialect::Standard)
+            .assert_value();
+    let AgentResponse::Correction { diagnostic, .. } = correction else {
+        panic!("an overlong verdict must request a correction");
+    };
+    assert!(diagnostic.to_string().contains("diagnostic.verdict"));
+}
+
+#[test]
+fn a_review_schema_states_the_bounds_and_output_budget() {
+    let contract = review_verifier_contract();
+    let schema = contract.provider_schema(ProviderSchemaDialect::Standard);
+    let findings =
+        &schema["properties"]["response"]["properties"]["diagnostic"]["properties"]["findings"];
+    assert_eq!(findings["maxItems"], 8);
+    assert_eq!(findings["items"]["properties"]["summary"]["maxLength"], 400);
+    let instructions = NodeInstructions::new("Review the change.").assert_value();
+    let prompt = render_agent_prompt_with_schema(
+        &instructions,
+        &Value::Null,
+        &contract,
+        ProviderSchemaDialect::Standard,
+    )
+    .assert_value();
+    assert!(prompt.contains("Review output budget"));
+    assert!(prompt.contains("At most 8 findings"));
+    assert!(prompt.contains("at most 400 characters"));
+
+    let strict = contract.provider_schema(ProviderSchemaDialect::OpenAiStrict);
+    let strict_json = serde_json::to_string(&strict).assert_value();
+    assert!(!strict_json.contains("maxItems"));
+    assert!(!strict_json.contains("maxLength"));
+    let strict_signals = &strict["properties"]["response"]["properties"]["signals"];
+    assert!(strict_signals["properties"].get("truncated").is_none());
+    assert!(
+        !strict_signals["required"]
+            .as_array()
+            .assert_value()
+            .iter()
+            .any(|name| name == "truncated")
+    );
+
+    let limited = render_agent_prompt_with_schema_and_budget(AgentPromptRequest {
+        instructions: &instructions,
+        input: &Value::Null,
+        response: &contract,
+        dialect: ProviderSchemaDialect::Standard,
+        max_output_tokens: Some(512),
+    })
+    .assert_value();
+    assert!(limited.contains("Review output budget: at most 512 tokens"));
+}
+
+#[test]
+fn a_truncated_review_builds_a_valid_truncated_signal_outcome() {
+    let mut contract = review_verifier_contract();
+    let NodeResponseContract::Verifier { signals, .. } = &mut contract else {
+        unreachable!("test contract is a verifier")
+    };
+    signals.insert(
+        FieldName::new("truncated").assert_value(),
+        NonEmptyEnumSet::new(vec![
+            EnumLabel::new("true").assert_value(),
+            EnumLabel::new("false").assert_value(),
+        ])
+        .assert_value(),
+    );
+    let outcome = contract
+        .truncated_outcome("Pi stopped at its output limit after receiving 1296 bytes")
+        .assert_value();
+    let WorkerOutcome::Verifier {
+        output,
+        signals,
+        diagnostic,
+        ..
+    } = outcome
+    else {
+        panic!("a review verifier must build a verifier outcome");
+    };
+    assert_eq!(output, json!({}));
+    assert_eq!(
+        signals
+            .get(&FieldName::new("truncated").assert_value())
+            .assert_value()
+            .as_str(),
+        "true"
+    );
+    assert_eq!(
+        signals
+            .get(&FieldName::new("verdict").assert_value())
+            .assert_value()
+            .as_str(),
+        "rejected"
+    );
+    assert!(
+        diagnostic["message"]
+            .as_str()
+            .assert_value()
+            .contains("1296 bytes")
+    );
+}
+
+fn review_contract_with_truncated_signal() -> NodeResponseContract {
+    let mut contract = review_verifier_contract();
+    let NodeResponseContract::Verifier { signals, .. } = &mut contract else {
+        unreachable!("test contract is a verifier")
+    };
+    signals.insert(
+        FieldName::new("truncated").assert_value(),
+        NonEmptyEnumSet::new(vec![
+            EnumLabel::new("true").assert_value(),
+            EnumLabel::new("false").assert_value(),
+        ])
+        .assert_value(),
+    );
+    contract
+}
+
+#[test]
+fn an_ordinary_review_verdict_does_not_need_the_optional_truncated_signal() {
+    let contract = review_contract_with_truncated_signal();
+    let response = json!({"response": {
+        "output": null,
+        "signals": {"verdict": "accepted"},
+        "diagnostic": {"message": "the change meets the request"}
+    }})
+    .to_string();
+    assert!(matches!(
+        resolve_review_response(&contract, &response, ProviderSchemaDialect::Standard)
+            .assert_value(),
+        AgentResponse::Complete(WorkerOutcome::Verifier { .. })
+    ));
+    let schema = contract.provider_schema(ProviderSchemaDialect::Standard);
+    let required = schema["properties"]["response"]["properties"]["signals"]["required"]
+        .as_array()
+        .assert_value();
+    assert!(!required.iter().any(|name| name == "truncated"));
+}
+
+#[test]
+fn a_message_and_findings_over_the_combined_cap_keep_the_verdict_and_shorten_feedback() {
+    let contract = review_verifier_contract();
+    let response = json!({"response": {
+        "output": null,
+        "signals": {"verdict": "rejected"},
+        "diagnostic": {
+            "message": "m".repeat(4_000),
+            "findings": (0..8)
+                .map(|index| json!({
+                    "summary": format!("{index}{}", "s".repeat(399)),
+                    "location": "src/checkout.rs:12"
+                }))
+                .collect::<Vec<_>>()
+        }
+    }})
+    .to_string();
+    let AgentResponse::Complete(WorkerOutcome::Verifier {
+        signals,
+        diagnostic,
+        ..
+    }) = resolve_review_response(&contract, &response, ProviderSchemaDialect::Standard)
+        .assert_value()
+    else {
+        panic!("a full finding set must not invalidate a successful verdict");
+    };
+    assert_eq!(
+        signals.get(&FieldName::new("verdict").assert_value()),
+        Some(&EnumLabel::new("rejected").assert_value())
+    );
+    let message = diagnostic["message"].as_str().assert_value();
+    assert_eq!(message.chars().count(), review::MAX_REVIEW_MESSAGE_CHARS);
+    assert!(message.ends_with("..."));
+}
+
+#[test]
+fn an_overlong_review_message_is_rejected_by_name() {
+    let contract = review_verifier_contract();
+    let response = json!({"response": {
+        "output": null,
+        "signals": {"verdict": "rejected"},
+        "diagnostic": {"message": "x".repeat(4_001)}
+    }})
+    .to_string();
+    let correction = resolve_review_response(&contract, &response, ProviderSchemaDialect::Standard)
+        .assert_value();
+    let AgentResponse::Correction { diagnostic, .. } = correction else {
+        panic!("an overlong message must request a correction");
+    };
+    assert!(diagnostic.to_string().contains("diagnostic.message"));
+    assert!(diagnostic.to_string().contains("maximum is 4000"));
+}
+
+#[test]
+fn structured_findings_are_merged_into_the_feedback_message() {
+    let contract = review_verifier_contract();
+    let response = json!({"response": {
+        "output": null,
+        "signals": {"verdict": "rejected"},
+        "diagnostic": {
+            "message": "repair the checkout flow",
+            "findings": [{"summary": "missing empty-cart check", "location": "src/checkout.rs:12"}]
+        }
+    }})
+    .to_string();
+    let AgentResponse::Complete(WorkerOutcome::Verifier { diagnostic, .. }) =
+        resolve_review_response(&contract, &response, ProviderSchemaDialect::Standard)
+            .assert_value()
+    else {
+        panic!("an ordinary verdict must parse");
+    };
+    let message = diagnostic["message"].as_str().assert_value();
+    assert!(message.contains("repair the checkout flow"), "{message}");
+    assert!(message.contains("missing empty-cart check"), "{message}");
+    assert!(message.contains("src/checkout.rs:12"), "{message}");
+}
+
+#[test]
+fn an_ordinary_good_review_verdict_still_parses_unchanged() {
+    let contract = review_verifier_contract();
+    let response = review_response(Value::Array(vec![finding("one issue".to_owned())]));
+    let AgentResponse::Complete(WorkerOutcome::Verifier {
+        signals,
+        diagnostic,
+        ..
+    }) = resolve_review_response(&contract, &response, ProviderSchemaDialect::Standard)
+        .assert_value()
+    else {
+        panic!("an ordinary verdict must still parse");
+    };
+    assert_eq!(
+        signals
+            .get(&FieldName::new("verdict").assert_value())
+            .assert_value()
+            .as_str(),
+        "rejected"
+    );
+    assert_eq!(diagnostic["findings"][0]["summary"], "one issue");
 }
 
 fn contract_signals(contract: &NodeResponseContract) -> BTreeMap<FieldName, NonEmptyEnumSet> {
@@ -790,6 +1138,22 @@ fn correction_names_an_unterminated_object() {
     let prompt = correction_prompt(&verifier_contract(), truncated);
     assert!(prompt.contains("Problem:"));
     assert!(prompt.contains(EnvelopeFault::Unterminated.problem()));
+
+    let AgentResponse::Correction { diagnostic, .. } = resolve_agent_response_with_schema(
+        &verifier_contract(),
+        truncated,
+        ProviderSchemaDialect::Standard,
+        None,
+    )
+    .assert_value() else {
+        panic!("an unterminated envelope must request a correction");
+    };
+    assert!(diagnostic.is_truncated());
+    assert!(
+        diagnostic
+            .rejected()
+            .is_some_and(|rejected| rejected.contains("looks good"))
+    );
 }
 
 #[test]
@@ -894,12 +1258,13 @@ fn tool_delivery_preserves_worker_null_and_verifier_contracts() {
     ];
     for (contract, valid) in cases {
         let message = render_agent_prompt(&instructions, &input, &contract).assert_value();
-        let tool = render_agent_prompt_with_delivery(
-            &instructions,
-            &input,
-            &contract,
-            ResponseDelivery::StructuredOutput,
-        )
+        let tool = render_agent_prompt_with_delivery(AgentMessagePromptRequest {
+            instructions: &instructions,
+            input: &input,
+            response: &contract,
+            delivery: ResponseDelivery::StructuredOutput,
+            max_output_tokens: None,
+        })
         .assert_value();
         // Authored instructions, runtime guidance, input and the contract precede delivery wording.
         let boundary = "The response contract describes the required type;";
@@ -998,4 +1363,411 @@ fn nested_worker_and_verifier_filepaths_validate_without_publishing_plain_string
         .validate_filepaths(&outcome, temp.path())
         .unwrap_err();
     assert!(error.to_string().contains("paths[0]"));
+}
+
+fn bounded_review_contract() -> NodeResponseContract {
+    let mut contract = review_verifier_contract();
+    if let NodeResponseContract::Verifier {
+        output,
+        signals,
+        diagnostic,
+    } = &mut contract
+    {
+        *output = serde_json::from_value(json!({
+            "kind": "record",
+            "fields": {
+                "body": { "type": { "kind": "string" }, "required": true }
+            }
+        }))
+        .assert_value();
+        signals.insert(
+            FieldName::new(review::TRUNCATED_FIELD).assert_value(),
+            NonEmptyEnumSet::new(vec![
+                EnumLabel::new("false").assert_value(),
+                EnumLabel::new("true").assert_value(),
+            ])
+            .assert_value(),
+        );
+        *diagnostic = serde_json::from_value(json!({
+            "kind": "record",
+            "fields": {
+                "message": { "type": { "kind": "string" }, "required": true },
+                "criteria": {
+                    "type": {
+                        "kind": "array",
+                        "items": {
+                            "kind": "record",
+                            "fields": {
+                                "id": { "type": { "kind": "string" }, "required": true },
+                                "pass": { "type": { "kind": "boolean" }, "required": true },
+                                "reason": { "type": { "kind": "string" }, "required": true }
+                            }
+                        }
+                    },
+                    "required": false
+                }
+            }
+        }))
+        .assert_value();
+    }
+    contract
+}
+
+#[test]
+fn an_unparseable_verdict_is_a_truncation_and_a_shape_fault_is_not() {
+    for detail in [
+        "the final response is not valid JSON: EOF while parsing an object",
+        "the final response is not valid JSON: unexpected end of input",
+        "provider response ended before its closing brace",
+    ] {
+        assert_eq!(
+            review::failure_reason(detail),
+            review::TRUNCATION_REASON,
+            "{detail}"
+        );
+    }
+    for detail in [
+        "response.criteria[0].reason is 900 characters; the maximum is 240",
+        "response.diagnostic must be a record",
+        "response.diagnostic is missing required field message",
+        "response.diagnostic contains undeclared field criteria",
+        "signals is missing required field verdict",
+        "signals contains undeclared field retries",
+        "signals.verdict contains undeclared label maybe",
+    ] {
+        assert_eq!(
+            review::failure_reason(detail),
+            review::INVALID_REASON,
+            "{detail}"
+        );
+    }
+}
+
+#[test]
+fn findings_only_guidance_never_asks_for_acceptance_criteria() {
+    let guidance = review::guidance(&review_diagnostic(), review::required_output_tokens());
+    assert!(guidance.contains("bounded message and findings"));
+    assert!(!guidance.contains("{id, pass, reason}"));
+
+    let criteria = bounded_review_contract();
+    let NodeResponseContract::Verifier { diagnostic, .. } = &criteria else {
+        panic!("expected a verifier contract");
+    };
+    let guidance = review::guidance(diagnostic, review::required_output_tokens());
+    assert!(guidance.contains("{id, pass, reason}"));
+}
+
+#[test]
+fn a_review_budget_uses_the_configured_limit_and_falls_back_to_the_shape_bound() {
+    let contract = bounded_review_contract();
+    let required = review::required_output_tokens();
+    assert_eq!(
+        contract.effective_max_output_tokens(None),
+        Some(required),
+        "an unconfigured reviewer still gets the bounded-verdict budget"
+    );
+    assert_eq!(
+        contract.effective_max_output_tokens(Some(32_000)),
+        Some(32_000),
+        "a configured maxTokens sizes the reviewer budget instead of a default"
+    );
+    assert_eq!(
+        contract.effective_max_output_tokens(Some(required)),
+        Some(required)
+    );
+}
+
+#[test]
+fn criteria_volumes_ids_and_reasons_are_capped_on_the_compact_verdict() {
+    let contract = bounded_review_contract();
+    let response = |criteria: serde_json::Value| {
+        json!({
+            "output": {"body": "done"},
+            "signals": {"verdict": "rejected", "truncated": "false"},
+            "diagnostic": {"message": "requirements missing", "criteria": criteria}
+        })
+    };
+    let criterion = |id: String, reason: String| json!({"id": id, "pass": false, "reason": reason});
+    let too_many = (0..=review::MAX_REVIEW_CRITERIA)
+        .map(|index| criterion(format!("c{index}"), "missing behavior".to_owned()))
+        .collect::<Vec<_>>();
+    let error = contract
+        .parse_agent_value(response(json!(too_many)))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "the maximum is {} criteria",
+            review::MAX_REVIEW_CRITERIA
+        )),
+        "{error}"
+    );
+    let long_id = contract
+        .parse_agent_value(response(json!([criterion(
+            "i".repeat(review::MAX_REVIEW_CRITERION_ID_CHARS + 1),
+            "missing behavior".to_owned(),
+        )])))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        long_id.contains(&format!(
+            "the maximum is {}",
+            review::MAX_REVIEW_CRITERION_ID_CHARS
+        )),
+        "{long_id}"
+    );
+    let long_reason = contract
+        .parse_agent_value(response(json!([criterion(
+            "c1".to_owned(),
+            "r".repeat(review::MAX_REVIEW_CRITERION_REASON_CHARS + 1),
+        )])))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        long_reason.contains(&format!(
+            "the maximum is {}",
+            review::MAX_REVIEW_CRITERION_REASON_CHARS
+        )),
+        "{long_reason}"
+    );
+}
+
+#[test]
+fn a_compact_verdict_carries_every_criterion_reason_into_feedback() {
+    let mut value = json!({
+        "message": "requirements failed",
+        "criteria": [
+            {"id": "c1", "pass": false, "reason": "missing retry on timeout"},
+            {"id": "c2", "pass": true, "reason": "delivered head stays available"}
+        ]
+    });
+    review::merge_findings_into_message(&mut value, "diagnostic").assert_value();
+    let message = value["message"].as_str().assert_value();
+    assert!(
+        message.contains("[fail] c1: missing retry on timeout"),
+        "{message}"
+    );
+    assert!(
+        message.contains("[pass] c2: delivered head stays available"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_full_set_of_criterion_reasons_is_merged_within_the_message_cap() {
+    let criteria = (0..review::MAX_REVIEW_CRITERIA)
+        .map(|index| {
+            json!({
+                "id": format!("criterion-{index}"),
+                "pass": false,
+                "reason": format!("{} {index}", "missing required behavior".repeat(6))
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut value = json!({"message": "requirements failed", "criteria": criteria});
+    review::merge_findings_into_message(&mut value, "diagnostic").assert_value();
+    let message = value["message"].as_str().assert_value();
+    assert_eq!(message.chars().count(), review::MAX_REVIEW_MESSAGE_CHARS);
+    assert!(message.ends_with("..."));
+    assert!(message.contains("criterion-0"));
+}
+
+#[test]
+fn a_placeholder_verdict_message_never_passes_review_validation() {
+    let error = review::validate_review_value(
+        "response.diagnostic",
+        &json!({"message": "<overall reason>"}),
+    )
+    .unwrap_err();
+    assert!(error.contains("placeholder"), "{error}");
+    review::validate_review_value("response.diagnostic", &json!({"message": "actual reason"}))
+        .assert_value();
+}
+
+#[test]
+fn only_the_compact_verdict_is_capped_and_specialist_findings_survive() {
+    let contract = NodeResponseContract::Verifier {
+        output: serde_json::from_value(json!({
+            "kind": "record",
+            "fields": {
+                "findings": {
+                    "type": {
+                        "kind": "array",
+                        "items": {
+                            "kind": "record",
+                            "fields": {
+                                "summary": { "type": { "kind": "string" }, "required": true },
+                                "location": { "type": { "kind": "string" }, "required": false }
+                            }
+                        }
+                    },
+                    "required": true
+                }
+            }
+        }))
+        .assert_value(),
+        signals: BTreeMap::from([(
+            FieldName::new("verdict").assert_value(),
+            NonEmptyEnumSet::new(vec![
+                EnumLabel::new("accepted").assert_value(),
+                EnumLabel::new("rejected").assert_value(),
+            ])
+            .assert_value(),
+        )]),
+        diagnostic: PayloadType::Null,
+    };
+    let findings = (0..12)
+        .map(|index| finding(format!("finding {index}")))
+        .collect::<Vec<_>>();
+    let outcome = contract
+        .parse_agent_value(json!({
+            "output": { "findings": findings },
+            "signals": { "verdict": "rejected" },
+            "diagnostic": null
+        }))
+        .assert_value();
+    contract.validate_outcome(&outcome).assert_value();
+}
+
+#[test]
+fn a_synthesized_truncated_verdict_passes_contract_validation() {
+    let mut contract = review_verifier_contract();
+    if let NodeResponseContract::Verifier { signals, .. } = &mut contract {
+        signals.insert(
+            FieldName::new(review::TRUNCATED_FIELD).assert_value(),
+            NonEmptyEnumSet::new(vec![
+                EnumLabel::new("false").assert_value(),
+                EnumLabel::new("true").assert_value(),
+            ])
+            .assert_value(),
+        );
+    }
+    let outcome = contract
+        .truncated_outcome(review::TRUNCATION_REASON)
+        .expect("a bounded review contract keeps its head as a truncated verdict");
+    contract.validate_outcome(&outcome).assert_value();
+    let WorkerOutcome::Verifier { output, .. } = &outcome else {
+        panic!("a truncated review must stay a verifier outcome");
+    };
+    assert!(!output.is_null());
+}
+
+#[test]
+fn review_head_provenance_ignores_free_text_and_prefers_the_review_scope() {
+    let real = "a".repeat(40);
+    let stale = "b".repeat(40);
+    let input = json!({
+        "deliveryFeedback": format!("an earlier review named headRevision: {stale}"),
+        "reviewContext": format!("diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\nheadRevision: {stale}"),
+        "reviewScope": { "headRevision": real }
+    });
+    assert_eq!(review::head_revision(&input), Some("a".repeat(40)));
+    assert_eq!(
+        review::head_revision(&json!({"deliveryFeedback": format!("headRevision: {stale}")})),
+        None
+    );
+}
+
+#[test]
+fn an_oversized_diff_is_reviewed_from_a_structured_summary() {
+    let instructions = NodeInstructions::new("Review the change.").assert_value();
+    let marker = "OMITTED-BODY-MARKER";
+    let mut diff =
+        String::from("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n");
+    for index in 0..2_000 {
+        diff.push_str(&format!(
+            "@@ -{index},1 +{index},1 @@\n-old {marker}\n+new {index}\n"
+        ));
+    }
+    let input = json!({
+        "task": "- checkout flow resumes after a declined card",
+        "reviewContext": {
+            "checks": "CHECKS-MARKER: cargo test passed",
+            "diff": format!("SETUP-MARKER: prepared the stack\n{diff}")
+        }
+    });
+    let prompt =
+        render_agent_prompt(&instructions, &input, &bounded_review_contract()).assert_value();
+
+    assert!(prompt.contains("diff_summary"));
+    assert!(prompt.contains("filesChanged"));
+    assert!(prompt.contains("checkout flow resumes after a declined card"));
+    assert!(prompt.contains("Do not re-read the whole tree"));
+    assert!(prompt.contains("CHECKS-MARKER"));
+    assert!(prompt.contains("SETUP-MARKER"));
+    assert!(!prompt.contains(marker));
+}
+
+#[test]
+fn an_exhausted_review_ladder_keeps_the_head_and_never_nulls_the_output() {
+    let contract = bounded_review_contract();
+    let state = AgentResponseState::new_review(
+        contract.clone(),
+        Some("0123456789abcdef".to_owned()),
+        &json!({"diff": "x".repeat(200_000)}),
+        "full input".to_owned(),
+    );
+    assert!(state.review.is_some());
+    assert_eq!(
+        review::attempt_after(1),
+        review::ReviewAttempt::ReducedInput
+    );
+    assert_eq!(review::attempt_after(2), review::ReviewAttempt::VerdictOnly);
+
+    let outcome = contract
+        .truncated_outcome(review::TRUNCATION_REASON)
+        .expect("a bounded review contract keeps its head as a truncated verdict");
+    let WorkerOutcome::Verifier {
+        output,
+        signals,
+        diagnostic,
+        ..
+    } = &outcome
+    else {
+        panic!("a truncated review must stay a verifier outcome");
+    };
+    assert!(!output.is_null());
+    assert_eq!(
+        signals.get(&FieldName::new(review::TRUNCATED_FIELD).assert_value()),
+        Some(&EnumLabel::new("true").assert_value())
+    );
+    assert!(diagnostic.to_string().contains(review::TRUNCATION_REASON));
+
+    let receipt = review::truncation_receipt(
+        &json!({ review::HEAD_REVISION_FIELD: "0123456789abcdef" }),
+        review::TRUNCATION_REASON,
+        3,
+        &["review_output_truncated: unfinished verdict".to_owned()],
+    );
+    assert_eq!(
+        receipt["reviewReceipt"]["headRevision"],
+        json!("0123456789abcdef")
+    );
+    assert_eq!(
+        receipt["reviewReceipt"]["reason"],
+        json!(review::TRUNCATION_REASON)
+    );
+    assert_eq!(
+        receipt["reviewReceipt"]["corrections"][0],
+        json!("review_output_truncated: unfinished verdict")
+    );
+
+    let prompt = review::verdict_only_prompt(
+        &contract,
+        &NodeResponseError::new("output was truncated".to_owned()),
+        review::ReviewAttempt::VerdictOnly,
+    );
+    assert!(prompt.contains("\"criteria\""));
+    assert!(prompt.contains("\"id\""));
+    assert!(prompt.contains("never quote a diff"));
+
+    let notice = review_attempt_notice(
+        "fixture",
+        1,
+        review::ReviewAttempt::VerdictOnly,
+        review::TRUNCATION_REASON,
+    );
+    assert!(notice.contains("review attempt 2 of 3"));
+    assert!(notice.contains("verdict-only"));
+    assert!(notice.contains(review::TRUNCATION_REASON));
 }

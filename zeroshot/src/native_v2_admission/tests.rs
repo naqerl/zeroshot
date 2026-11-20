@@ -634,6 +634,75 @@ async fn rejects_invalid_caller_declared_model_limits_at_admission() {
         .assert_value();
 }
 
+#[tokio::test]
+async fn bounded_review_nodes_require_a_configured_output_budget_that_fits_the_verdict() {
+    fn review_verifier() -> Value {
+        json!({
+            "kind":"verifier", "name":"reviewer", "worker":"builtin.agent.reviewer@1",
+            "instructions": authored_instructions("builtin.agent.reviewer@1"),
+            "input":{"kind":"null"}, "output":{"kind":"null"},
+            "inputBindings":[], "writeBindings":[], "timeoutMs":1000, "attempts":1,
+            "signals":{"verdict":["accepted","rejected"]},
+            "diagnostic":{"kind":"record","fields":{
+                "message":{"type":{"kind":"string"},"required":true},
+                "criteria":{"type":{"kind":"array","items":{"kind":"record","fields":{
+                    "id":{"type":{"kind":"string"},"required":true},
+                    "pass":{"type":{"kind":"boolean"},"required":true},
+                    "reason":{"type":{"kind":"string"},"required":true}
+                }}},"required":false}
+            }}
+        })
+    }
+
+    fn with_max_tokens(max_tokens: u32) -> NodeRuntimeBinding {
+        let mut binding = binding("claude-sonnet-5", None);
+        let NodeRuntimeBinding::Agent {
+            max_tokens: binding_max_tokens,
+            ..
+        } = &mut binding
+        else {
+            unreachable!("fixture only builds agent bindings")
+        };
+        *binding_max_tokens = Some(max_tokens);
+        binding
+    }
+
+    let required = crate::native_v2_runner::review_required_output_tokens();
+    let nodes = |max_tokens| {
+        BTreeMap::from([
+            (named("work"), binding("claude-sonnet-5", None)),
+            (named("reviewer"), with_max_tokens(max_tokens)),
+        ])
+    };
+    let graph = || {
+        graph(vec![
+            null_step("work", "agent.work@1"),
+            review_verifier(),
+            succeed("done"),
+        ])
+    };
+
+    let error = NativeV2Admission
+        .admit(submission(graph(), nodes(required - 1)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            NativeV2AdmissionError::InvalidRuntimeBinding { node, detail }
+                if node == &named("reviewer")
+                    && detail.contains("bounded review")
+                    && detail.contains(&required.to_string())
+        ),
+        "{error:?}"
+    );
+
+    NativeV2Admission
+        .admit(submission(graph(), nodes(required)))
+        .await
+        .assert_value();
+}
+
 #[path = "tests/comments.rs"]
 mod comments;
 
