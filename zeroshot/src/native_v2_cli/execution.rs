@@ -99,6 +99,7 @@ where
     }
     match command {
         NativeV2CliCommand::Run(run) => execute_run(*run, context, signal, output).await,
+        NativeV2CliCommand::Eval(command) => eval::execute(command, context, signal, output).await,
         NativeV2CliCommand::File(_)
         | NativeV2CliCommand::Update
         | NativeV2CliCommand::TargetServe(_)
