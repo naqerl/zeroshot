@@ -49,9 +49,9 @@ pub(crate) const EVAL_JUDGE_WORKER_REF: &str = "builtin.eval.judge@1";
 
 /// Attempts the eval judge step declares, and the ceiling admission applies to it.
 ///
-/// The hosted target this fork talks to caps a verifier at two attempts, so the judge declares
-/// two; a third attempt is refused at admission with `unsupported native-v2 attempt count 3`.
-pub(crate) const EVAL_JUDGE_ATTEMPTS: u64 = 2;
+/// The hosted target this fork talks to admits one attempt per verifier step, so the judge
+/// declares one; a second is refused at admission with `unsupported native-v2 attempt count 2`.
+pub(crate) const EVAL_JUDGE_ATTEMPTS: u64 = 1;
 
 const MAX_ID_BYTES: usize = 128;
 
