@@ -765,7 +765,6 @@ where
             validate_only: false,
             submission_key: Some(submission_key(identity, attempt)),
             forward_github_token: false,
-            workspace: None,
         };
         let submission = {
             let detach = self.signal.wait();
@@ -814,7 +813,7 @@ where
         let context = self.context;
         let target = self.target;
         let deadline = Instant::now() + SETTLEMENT_TIMEOUT;
-        let params = RunStatusParams::new(RunId::new(run_id));
+        let params = RunStatusParams { run_id: RunId::new(run_id) };
         loop {
             // The detach request bounds the status read itself, so Ctrl-C ends the command instead
             // of waiting on a target that never answers.

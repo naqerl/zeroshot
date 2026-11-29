@@ -161,7 +161,18 @@ impl Directory {
 fn rename(source: (RawFd, &OsStr), destination: (RawFd, &OsStr), exclusive: bool) -> Result<()> {
     let source_name = component(source.1)?;
     let destination_name = component(destination.1)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            source.0,
+            source_name.as_ptr(),
+            destination.0,
+            destination_name.as_ptr(),
+            if exclusive { libc::RENAME_NOREPLACE } else { 0 },
+        ) as libc::c_int
+    };
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     let result = unsafe {
         libc::renameat2(
             source.0,
