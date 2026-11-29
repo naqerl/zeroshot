@@ -48,7 +48,10 @@ pub const EVAL_SCHEMA: &str = "zeroshot.eval/v1";
 pub(crate) const EVAL_JUDGE_WORKER_REF: &str = "builtin.eval.judge@1";
 
 /// Attempts the eval judge step declares, and the ceiling admission applies to it.
-pub(crate) const EVAL_JUDGE_ATTEMPTS: u64 = 3;
+///
+/// The hosted target this fork talks to caps a verifier at two attempts, so the judge declares
+/// two; a third attempt is refused at admission with `unsupported native-v2 attempt count 3`.
+pub(crate) const EVAL_JUDGE_ATTEMPTS: u64 = 2;
 
 const MAX_ID_BYTES: usize = 128;
 
