@@ -33,12 +33,27 @@ fn fixture_workspace() -> (TempDir, String) {
         workspace.path(),
         &["init", "--quiet", "--initial-branch=main"],
     );
+    // An eval creates one branch per sample on `origin`, so the fixture's origin has to be a real
+    // repository. It lives inside `.git`, which keeps it out of the worktree every sample is
+    // submitted from, and needs no network.
+    let origin = workspace.path().join(".git/eval-origin.git");
+    git(
+        workspace.path(),
+        &["init", "--quiet", "--bare", origin.to_str().assert_value()],
+    );
+    git(
+        workspace.path(),
+        &["remote", "add", "origin", origin.to_str().assert_value()],
+    );
+    // A local path names no repository, so a second remote carries the HTTPS location the
+    // submission resolves its repository from. Only the fake backend ever sees it, and the local
+    // `origin` is where the per-sample branches really go.
     git(
         workspace.path(),
         &[
             "remote",
             "add",
-            "origin",
+            "acme",
             "https://github.com/acme/project.git",
         ],
     );
@@ -51,6 +66,15 @@ fn fixture_workspace() -> (TempDir, String) {
     git(workspace.path(), &["branch", "candidate"]);
     let candidate = git(workspace.path(), &["rev-parse", "candidate^{commit}"]);
     (workspace, candidate.trim().to_owned())
+}
+
+/// The branches the fixture's bare origin holds, as `refs/heads/...` names.
+fn origin_branches(workspace: &Path) -> Vec<String> {
+    git(workspace, &["ls-remote", "--heads", "origin"])
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn agent_arm_runtime() -> RuntimePlan {
@@ -81,27 +105,41 @@ fn agent_arm_graph() -> GraphSpec {
 }
 
 fn document(slug: &str, head: &str, target: Option<&str>, judge: bool) -> EvalDocument {
+    let mut document = document_with(slug, &[("arm", head)], 1, target);
+    document.judge = judge.then(|| crate::native_v2_eval::EvalJudge {
+        template: "eval-judge".to_owned(),
+    });
+    document
+}
+
+/// One eval over `arms`, each measured `runs_per_arm` times.
+fn document_with(
+    slug: &str,
+    arms: &[(&str, &str)],
+    runs_per_arm: u32,
+    target: Option<&str>,
+) -> EvalDocument {
     let mut document: EvalDocument = serde_json::from_value(json!({
         "schema":"zeroshot.eval/v1",
         "slug":slug,
         "description":"Judge one eval sample",
-        "runsPerArm":1,
+        "runsPerArm":runs_per_arm,
         "input":{"task":"repair the fixture"},
         "scoring":{
             "criteria":[{"id":"quality","description":"Review quality","weight":2.0}]
         },
-        "arms":[{
-            "id":"arm",
-            "head":head,
-            "graph":agent_arm_graph(),
-            "runtime":agent_arm_runtime()
-        }]
+        "arms":arms
+            .iter()
+            .map(|(id, head)| json!({
+                "id":id,
+                "head":head,
+                "graph":agent_arm_graph(),
+                "runtime":agent_arm_runtime()
+            }))
+            .collect::<Vec<_>>()
     }))
     .assert_value();
     document.target = target.map(str::to_owned);
-    document.judge = judge.then(|| crate::native_v2_eval::EvalJudge {
-        template: "eval-judge".to_owned(),
-    });
     document
 }
 
@@ -159,17 +197,28 @@ async fn eval_run_submits_every_sample_to_the_target_the_flag_names() {
         })
         .assert_value();
     assert_eq!(submit.0.as_deref(), Some("staging"));
-    assert_eq!(*submit.1, None, "the branch name is never submitted");
+    let stamp = summary["stamp"].as_str().assert_value();
+    let branch = format!("eval/alpha/arm/0-{stamp}");
+    assert_eq!(
+        submit.1.as_deref(),
+        Some(branch.as_str()),
+        "each sample is submitted on a branch of its own rather than on the arm's head branch"
+    );
     assert_eq!(submit.2.as_deref(), Some(candidate.as_str()));
     assert!(calls.iter().any(|call| matches!(
         call,
         Call::Status { target: Some(target), .. } if target == "staging"
     )));
+    assert_eq!(
+        origin_branches(workspace.path()),
+        [format!("refs/heads/{branch}")],
+        "the sample's branch exists on origin before the sample is submitted"
+    );
 
     let recorded: crate::native_v2_eval::config::ArmSource = serde_json::from_slice(
         &std::fs::read(
             root.join("runs/alpha")
-                .join(summary["stamp"].as_str().assert_value())
+                .join(stamp)
                 .join("arm-0/source.json"),
         )
         .assert_value(),
@@ -179,6 +228,199 @@ async fn eval_run_submits_every_sample_to_the_target_the_flag_names() {
     assert_eq!(
         recorded.revision.as_ref().map(|revision| revision.as_str()),
         Some(candidate.as_str())
+    );
+    assert_eq!(
+        recorded
+            .target_branch
+            .as_ref()
+            .map(|branch| branch.as_str()),
+        Some(branch.as_str()),
+        "the evidence names the branch this sample delivered to"
+    );
+}
+
+#[tokio::test]
+async fn eval_run_refuses_a_sample_it_cannot_give_a_branch_of_its_own() {
+    let (workspace, _) = fixture_workspace();
+    let root = store(
+        workspace.path(),
+        &document("alpha", "candidate", Some("prod"), false),
+    );
+    // A sample whose branch cannot be created has nowhere to deliver, so the pass stops instead of
+    // submitting work that would integrate whatever the branch happens to hold.
+    let missing = workspace.path().join("no-such-origin.git");
+    git(
+        workspace.path(),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            missing.to_str().assert_value(),
+        ],
+    );
+    let backend = FakeBackend::with_run_outputs(vec![json!({"patch":"diff --git a/x b/x"})]);
+
+    let (outcome, _) = execute(run_command(&root, Some("prod")), &backend).await;
+    let Err(error) = outcome else {
+        panic!("a sample with no branch to deliver to is refused");
+    };
+    let message = format!("{error:?}");
+    assert!(
+        message.contains("cannot read origin for sample target branch"),
+        "{message}"
+    );
+    assert!(message.contains("eval/alpha/arm/0-"), "{message}");
+    assert!(
+        !backend
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Submit { .. })),
+        "the sample is never submitted without a branch of its own"
+    );
+}
+
+#[tokio::test]
+async fn eval_run_delivers_every_sample_of_every_arm_onto_a_branch_of_its_own() {
+    let (workspace, candidate) = fixture_workspace();
+    let arms = [("baseline", "candidate"), ("candidate", "candidate")];
+    let root = store(
+        workspace.path(),
+        &document_with("alpha", &arms, 2, Some("prod")),
+    );
+    let backend = FakeBackend::with_run_outputs(vec![
+        json!({"patch":"baseline 0"}),
+        json!({"patch":"baseline 1"}),
+        json!({"patch":"candidate 0"}),
+        json!({"patch":"candidate 1"}),
+    ]);
+
+    let (outcome, summary) = execute_summary(run_command(&root, Some("prod")), &backend).await;
+    assert_eq!(outcome.assert_value(), CliOutcome::Completed);
+    let stamp = summary["stamp"].as_str().assert_value();
+    let expected = [
+        format!("eval/alpha/baseline/0-{stamp}"),
+        format!("eval/alpha/baseline/1-{stamp}"),
+        format!("eval/alpha/candidate/0-{stamp}"),
+        format!("eval/alpha/candidate/1-{stamp}"),
+    ];
+    assert_eq!(
+        submitted_branches(&backend),
+        expected,
+        "every sample is submitted on the branch of its own, so no two samples share a delivery base"
+    );
+    let revisions = backend
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Submit { revision, .. } => revision,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(revisions, vec![candidate; 4]);
+    let mut expected_refs = expected
+        .iter()
+        .map(|branch| format!("refs/heads/{branch}"))
+        .collect::<Vec<_>>();
+    expected_refs.sort();
+    assert_eq!(
+        origin_branches(workspace.path()),
+        expected_refs,
+        "the pass created one branch per sample on origin, and nothing else"
+    );
+
+    let recorded: Value =
+        serde_json::from_slice(&std::fs::read(root.join("runs/alpha/summary.json")).assert_value())
+            .assert_value();
+    let recorded_branches = recorded["samples"]
+        .as_array()
+        .assert_value()
+        .iter()
+        .map(|sample| sample["targetBranch"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        recorded_branches,
+        expected
+            .iter()
+            .map(|branch| Some(branch.clone()))
+            .collect::<Vec<_>>(),
+        "summarized evidence names the branch each sample delivered to, which is how its work is found later"
+    );
+}
+
+/// A pass prepares every branch it may still submit before it submits anything, so a branch that
+/// cannot be prepared costs no run. Both branches exist after a pass that measured nothing, and a
+/// resumed pass refuses the broken one before it resubmits the sample that could have run.
+#[tokio::test]
+async fn eval_run_prepares_every_pending_branch_before_it_submits_anything() {
+    let (workspace, _) = fixture_workspace();
+    let root = store(
+        workspace.path(),
+        &document_with("alpha", &[("arm", "candidate")], 2, Some("prod")),
+    );
+    let backend = FakeBackend::default();
+    let (outcome, interrupted) = execute_until_detached(
+        run_command_with(&root, Some("prod"), StampFlags::default()),
+        &backend,
+    )
+    .await;
+    assert_eq!(outcome.assert_value(), CliOutcome::Detached);
+    let stamp = interrupted["stamp"].as_str().assert_value().to_owned();
+    let first = format!("refs/heads/eval/alpha/arm/0-{stamp}");
+    let refused_ref = format!("refs/heads/eval/alpha/arm/1-{stamp}");
+    assert_eq!(
+        origin_branches(workspace.path()),
+        [first.clone(), refused_ref.clone()],
+        "the pass creates a branch for every pending sample before it submits the first one"
+    );
+
+    // The second sample's branch now holds a revision of its own, so preparing it has to refuse.
+    let tree = git(workspace.path(), &["rev-parse", "HEAD^{tree}"]);
+    let foreign = git(
+        workspace.path(),
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            "HEAD",
+            "-m",
+            "another sample's delivery",
+        ],
+    );
+    git(
+        workspace.path(),
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("{}:{refused_ref}", foreign.trim()),
+        ],
+    );
+
+    let backend = FakeBackend::with_run_outputs(vec![json!({"patch":"never submitted"})]);
+    let (outcome, _) = execute(
+        run_command_with(&root, Some("prod"), StampFlags::default()),
+        &backend,
+    )
+    .await;
+    let Err(error) = outcome else {
+        panic!("a sample branch that holds another revision is refused");
+    };
+    let message = format!("{error:?}");
+    let refused = refused_ref.trim_start_matches("refs/heads/");
+    assert!(message.contains(refused), "{message}");
+    assert!(message.contains("already points at"), "{message}");
+    assert!(
+        message.contains(&format!("git push origin --delete {refused}")),
+        "the refusal names the command that clears the branch: {message}"
+    );
+    assert!(
+        submitted_branches(&backend).is_empty(),
+        "no sample is submitted when a later sample's branch cannot be prepared"
+    );
+    assert_eq!(
+        origin_branches(workspace.path()),
+        [first, refused_ref],
+        "the pass created no branch and moved none while it refused"
     );
 }
 
@@ -338,6 +580,18 @@ fn submission_keys(backend: &FakeBackend) -> Vec<String> {
         .into_iter()
         .filter_map(|call| match call {
             Call::Submit { submission_key, .. } => Some(submission_key),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The branch of every run this pass submitted, in call order.
+fn submitted_branches(backend: &FakeBackend) -> Vec<String> {
+    backend
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Submit { branch, .. } => branch,
             _ => None,
         })
         .collect()
@@ -556,6 +810,16 @@ async fn eval_run_retries_a_retired_failure_only_with_retry_failed() {
     assert_ne!(
         retried_keys[0], failed_keys[0],
         "the retry claims a new attempt, so the target cannot replay the retired run"
+    );
+    assert_eq!(
+        submitted_branches(&backend),
+        [format!("eval/alpha/arm/0-{stamp}")],
+        "the retried sample is measured on the branch its earlier pass prepared"
+    );
+    assert_eq!(
+        origin_branches(workspace.path()),
+        [format!("refs/heads/eval/alpha/arm/0-{stamp}")],
+        "the resumed pass reuses that branch instead of creating another one"
     );
 
     let directory = root.join("runs/alpha").join(&stamp).join("arm-0");

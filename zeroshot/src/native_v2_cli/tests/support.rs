@@ -884,10 +884,11 @@ impl NativeV2CliBackend for FakeBackend {
             return Ok(runtime_failure_status(&params.run_id));
         }
         if let Some(output) = self.run_outputs.lock().assert_value().pop_front() {
+            // `HostedRunStatusResult` denies unknown fields and carries no part identity: the run
+            // id is the whole identity a caller is given. A fixture that repeated the id as a part
+            // made the status doc undecodable, so it names the run once.
             return serde_json::from_value(json!({
                 "runId":params.run_id,
-                "partId":params.run_id,
-                "currentPartId":params.run_id,
                 "title":"Repair checkout",
                 "source":source(),
                 "size":"medium",

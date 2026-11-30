@@ -330,6 +330,96 @@ async fn existing_local_remote_branch_integrates_and_reviews_an_advanced_target_
 }
 
 #[tokio::test]
+async fn a_sample_delivers_onto_its_own_branch_and_never_onto_a_sibling_sample_branch() {
+    let repo = TempRepo::candidate();
+    let pinned = repo.base.clone();
+    let first = "eval/alpha/baseline/0-1795913800237";
+    let second = "eval/alpha/baseline/1-1795913800237";
+    for branch in [first, second] {
+        git(
+            &repo.workspace,
+            &["push", "origin", &format!("{pinned}:refs/heads/{branch}")],
+        );
+    }
+    // The first sample of the arm delivered its work, and the branch every sample of the arm used
+    // to share advanced with it. The second sample starts from the same pinned revision.
+    fs::write(repo.workspace.join("first.txt"), "first sample\n").assert_value();
+    commit_all(&repo.workspace, "first sample");
+    let first_tip = git_output(&repo.workspace, &["rev-parse", "HEAD"]);
+    git(
+        &repo.workspace,
+        &["push", "origin", &format!("{first_tip}:refs/heads/{first}")],
+    );
+    git(
+        &repo.workspace,
+        &["push", "origin", &format!("{first_tip}:refs/heads/main")],
+    );
+    git(&repo.workspace, &["reset", "--hard", &pinned]);
+    fs::write(repo.workspace.join("second.txt"), "second sample\n").assert_value();
+
+    let authority = Arc::new(FakeGitHub::new(repo.remote.clone(), Script::NoCi));
+    let adapter = Arc::new(NativeV2DeliveryAdapter::new(
+        NativeV2DeliveryConfig {
+            local_branch: None,
+            delivery_run_id: RunId::new("eval-sample-second"),
+            adopt_existing_delivery: false,
+            git_identity: None,
+            commit_identity: None,
+            commit_co_author: None,
+            workspace: repo.workspace.clone(),
+            git_program: "/usr/bin/git".into(),
+            target: DeliveryTarget::new("acme/project", second, pinned.clone()).assert_value(),
+            poll: DeliveryPollPolicy::new(3, Duration::ZERO).assert_value(),
+        },
+        authority,
+    ));
+    let mode = DeliveryMode::PullRequest;
+    let request = DeliveryRunRequest {
+        repo: &repo,
+        attempts: 3,
+        mode,
+        run_id: "eval-sample-second",
+        refresh: None,
+    };
+
+    let delivered = run_with_adapter(request, adapter).await;
+
+    let receipt = assert_delivery_signal(&delivered.outcome, mode.success_outcome());
+    let head = receipt["headRevision"].as_str().assert_value();
+    git(
+        &repo.workspace,
+        &["merge-base", "--is-ancestor", &pinned, head],
+    );
+    assert_eq!(
+        git_output(&repo.workspace, &["show", &format!("{head}:second.txt")]),
+        "second sample"
+    );
+    let tree = git_output(&repo.workspace, &["ls-tree", "-r", "--name-only", head]);
+    assert!(
+        !tree.lines().any(|path| path == "first.txt"),
+        "the sample's tree carries only its own work: {tree}"
+    );
+    // One parent is the invariant itself: delivery that merged the pinned base into its own
+    // commit, or recorded a merge of another branch, would still carry only `second.txt` in its
+    // tree while the delivered history no longer descends straight from the sample's base.
+    let parents = git_output(&repo.workspace, &["rev-list", "--parents", "-n", "1", head]);
+    assert_eq!(
+        parents.split_whitespace().count(),
+        2,
+        "the published head is the sample's own commit on its pinned base, not a merge: {parents}"
+    );
+    assert!(
+        !Command::new("git")
+            .args(["merge-base", "--is-ancestor", &first_tip, head])
+            .current_dir(&repo.workspace)
+            .status()
+            .assert_value()
+            .success(),
+        "a sibling sample's commit is never part of this sample's history"
+    );
+}
+
+#[tokio::test]
 async fn target_advancing_during_review_requires_another_review_before_push() {
     let (mut fixture, authority, adapter) = UpdatedTarget::harness(Script::NoCi);
     let mode = DeliveryMode::PullRequest;
