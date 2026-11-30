@@ -1128,7 +1128,9 @@ Options:
   -h, --help
           Print help</code></pre></section>
 <section id="zeroshot-eval-clean"><h4><code>zeroshot eval clean</code></h4>
-<pre><code>Remove a stored eval and the run bundles published for it
+<pre><code>Remove a stored eval and the run bundles published for it.
+
+The sample branches the runs delivered to live on the target, not in the bundle, so they survive this command.
 
 Usage: zeroshot eval clean [OPTIONS] &lt;SLUG&gt;
 
@@ -1143,9 +1145,11 @@ Options:
           [default: .]
 
   -h, --help
-          Print help</code></pre></section>
+          Print help (see a summary with &#39;-h&#39;)</code></pre></section>
 <section id="zeroshot-eval-run"><h4><code>zeroshot eval run</code></h4>
-<pre><code>Run one stored eval&#39;s samples on its target and judge the delivered patches
+<pre><code>Run one stored eval&#39;s samples on its target and judge the delivered patches.
+
+Every sample is delivered onto a branch of its own, named `eval/&lt;slug&gt;/&lt;arm&gt;/&lt;sample&gt;-&lt;stamp&gt;` and created at the arm&#39;s pinned revision before the sample is submitted. A sample therefore never integrates another sample&#39;s commits, and a stamp that stops halfway leaves each run it did measure on its own branch. Those branches outlive the stamp&#39;s bundle too, because the target&#39;s reviews reference them: delete a stamp&#39;s branches with `git push origin --delete` once its reviews are no longer needed.
 
 Usage: zeroshot eval run [OPTIONS] &lt;SLUG&gt;
 
@@ -1172,7 +1176,7 @@ Options:
           Re-run the failed stages of the resumed stamp
 
   -h, --help
-          Print help</code></pre></section>
+          Print help (see a summary with &#39;-h&#39;)</code></pre></section>
 <section id="zeroshot-eval-help"><h4><code>zeroshot eval help</code></h4>
 <pre><code>Print this message or the help of the given subcommand(s)
 

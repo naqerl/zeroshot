@@ -32,7 +32,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use openengine_cluster_protocol::{NodeRuntimeBinding, TokenCount, TokenUsage};
+use openengine_cluster_protocol::{NodeRuntimeBinding, SourceBranchId, TokenCount, TokenUsage};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -146,6 +146,13 @@ pub struct SampleSummary {
     pub sample: u32,
     pub run_id: String,
     pub source: ArmSource,
+    /// The branch this sample's delivery targets, which no other sample shares.
+    ///
+    /// It is the aggregate's copy of the branch an older `source.json` may predate, so a reader of
+    /// `summary.json` alone can still find the work this sample delivered, and clean the branches
+    /// up once the stamp is no longer needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<SourceBranchId>,
     pub status: SampleStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -819,6 +826,7 @@ pub(crate) fn sample_summary(
         arm: arm.id.clone(),
         sample,
         run_id: result.run_id,
+        target_branch: source.target_branch.clone(),
         source,
         status,
         reason,
@@ -1500,9 +1508,10 @@ pub(crate) fn report(summary: &RunSummary) -> String {
     report.push('\n');
     let _ = writeln!(
         report,
-        "| Arm | Sample | Status | Passed/Verdicts | Quality | Time (s) | Cost (USD) |"
+        "| Arm | Sample | Status | Passed/Verdicts | Quality | Time (s) | Cost (USD) | \
+         Target branch |"
     );
-    let _ = writeln!(report, "| --- | --- | --- | --- | --- | --- | --- |");
+    let _ = writeln!(report, "| --- | --- | --- | --- | --- | --- | --- | --- |");
     for sample in &summary.samples {
         let passed = sample
             .verdicts
@@ -1511,7 +1520,7 @@ pub(crate) fn report(summary: &RunSummary) -> String {
             .count();
         let _ = writeln!(
             report,
-            "| {} | {} | {} | {}/{} | {} | {} | {} |",
+            "| {} | {} | {} | {}/{} | {} | {} | {} | {} |",
             sample.arm,
             sample.sample,
             match sample.status {
@@ -1523,6 +1532,12 @@ pub(crate) fn report(summary: &RunSummary) -> String {
             decimal(sample.score),
             seconds(sample.duration_ms.map(|milliseconds| milliseconds as f64)),
             usd(sample.cost_usd),
+            // The branch is part of the evidence: it is how a reader finds the delivered work of
+            // one sample without confusing it with the work of the sample measured beside it.
+            sample
+                .target_branch
+                .as_ref()
+                .map_or("n/a", |branch| branch.as_str()),
         );
     }
     report.push('\n');

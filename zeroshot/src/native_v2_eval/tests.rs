@@ -510,6 +510,233 @@ async fn an_unresolvable_branch_is_refused_instead_of_sent_as_a_name() {
     );
 }
 
+#[test]
+fn every_sample_of_an_arm_delivers_onto_a_branch_of_its_own() {
+    let evaluation = document("alpha");
+    let first = super::config::sample_target_branch(&evaluation, "1712345678901", "baseline", 0)
+        .expect("a sample branch");
+    assert_eq!(first.as_str(), "eval/alpha/baseline/0-1712345678901");
+    assert_eq!(
+        super::config::sample_target_branch(&evaluation, "1712345678901", "baseline", 0)
+            .expect("a sample branch"),
+        first,
+        "the name is derived, so a resumed stamp reuses the branch its earlier pass created"
+    );
+
+    let second =
+        super::config::sample_target_branch(&evaluation, "1712345678901", "baseline", 1).unwrap();
+    let other_arm =
+        super::config::sample_target_branch(&evaluation, "1712345678901", "candidate", 0).unwrap();
+    let other_stamp =
+        super::config::sample_target_branch(&evaluation, "1712345678999", "baseline", 0).unwrap();
+    let branches = [&first, &second, &other_arm, &other_stamp];
+    for (index, branch) in branches.iter().enumerate() {
+        for other in &branches[index + 1..] {
+            assert_ne!(
+                branch, other,
+                "two samples must never be delivered onto the same branch"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_stamp_that_cannot_name_a_branch_is_refused_by_name() {
+    let evaluation = document("alpha");
+    let error =
+        super::config::sample_target_branch(&evaluation, "bad stamp", "baseline", 0).unwrap_err();
+    assert!(
+        matches!(&error, EvalError::Invalid(message)
+            if message.contains("bad stamp")
+                && message.contains("cannot be a Git branch component")
+                && message.contains("--stamp")),
+        "{error:?}"
+    );
+}
+
+/// A slug or arm id is not something `--stamp` can fix, so the refusal has to name it instead of
+/// advising a new stamp.
+#[test]
+fn a_slug_or_arm_that_cannot_name_a_branch_is_refused_by_name() {
+    let mut evaluation = document("alpha beta");
+    let error = super::config::sample_target_branch(&evaluation, "1712345678901", "baseline", 0)
+        .unwrap_err();
+    assert!(
+        matches!(&error, EvalError::Invalid(message)
+            if message.contains("the slug \"alpha beta\"")
+                && message.contains("cannot be a Git branch component")
+                && !message.contains("--stamp")),
+        "{error:?}"
+    );
+
+    evaluation.slug = "alpha".to_owned();
+    evaluation.arms[0].id = "base line".to_owned();
+    let error = super::config::sample_target_branch(&evaluation, "1712345678901", "base line", 0)
+        .unwrap_err();
+    assert!(
+        matches!(&error, EvalError::Invalid(message)
+            if message.contains("the arm id \"base line\"")
+                && !message.contains("--stamp")),
+        "{error:?}"
+    );
+}
+
+/// Three usable components can still compose a name Git refuses, and a new stamp cannot make a
+/// 261-byte name fit, so that refusal names the length instead.
+#[test]
+fn a_composed_branch_name_that_is_too_long_names_the_length_it_must_fit() {
+    let mut evaluation = document(&"a".repeat(120));
+    evaluation.arms[0].id = "b".repeat(120);
+    let error = super::config::sample_target_branch(
+        &evaluation,
+        "1712345678901",
+        &evaluation.arms[0].id,
+        0,
+    )
+    .unwrap_err();
+    let message = match &error {
+        EvalError::Invalid(message) => message.clone(),
+        other => panic!("{other:?}"),
+    };
+    // "eval/" + 120-byte slug + "/" + 120-byte arm + "/0-" + 13-byte stamp.
+    assert!(
+        message.contains("is 262 bytes") && message.contains("255"),
+        "{message}"
+    );
+    assert!(message.contains("shorten"), "{message}");
+    assert!(!message.contains("--stamp"), "{message}");
+}
+
+/// The workspace of an eval fixture: a checkout whose `origin` is a bare repository beside it.
+fn fixture_checkout() -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let fixture = TempDir::new().unwrap();
+    let checkout = fixture.path().join("checkout");
+    let origin = fixture.path().join("origin.git");
+    fs::create_dir(&checkout).unwrap();
+    git(&checkout, &["init", "--quiet", "--initial-branch=main"]);
+    git(
+        &checkout,
+        &["init", "--quiet", "--bare", origin.to_str().unwrap()],
+    );
+    git(
+        &checkout,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    fs::write(checkout.join("README.md"), "eval fixture\n").unwrap();
+    git(&checkout, &["add", "README.md"]);
+    git(&checkout, &["commit", "--quiet", "-m", "eval fixture"]);
+    (fixture, checkout, origin)
+}
+
+fn remote_branches(workspace: &std::path::Path) -> Vec<String> {
+    git(workspace, &["ls-remote", "--heads", "origin"])
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_sample_branch_is_created_at_the_pinned_revision_and_never_moved() {
+    use openengine_cluster_protocol::SourceRevisionId;
+
+    let (_fixture, workspace, _origin) = fixture_checkout();
+    let evaluation = document("alpha");
+    let pinned = git(&workspace, &["rev-parse", "HEAD^{commit}"]);
+    let revision = SourceRevisionId::new(pinned.trim()).unwrap();
+    let branch = super::config::sample_target_branch(&evaluation, "stamp", "baseline", 0).unwrap();
+
+    super::config::ensure_sample_branch(&workspace, &evaluation, &branch, &revision)
+        .await
+        .expect("a fresh sample branch");
+    assert_eq!(
+        remote_branches(&workspace),
+        [format!("refs/heads/{}", branch.as_str())]
+    );
+
+    // A resumed stamp, and a sample measured again, reuse the branch they created.
+    super::config::ensure_sample_branch(&workspace, &evaluation, &branch, &revision)
+        .await
+        .expect("an existing sample branch at the pinned revision");
+    assert_eq!(remote_branches(&workspace).len(), 1);
+
+    // Work that another measurement delivered onto the branch is never replaced by this one.
+    fs::write(workspace.join("delivered.txt"), "another sample\n").unwrap();
+    git(&workspace, &["add", "delivered.txt"]);
+    git(&workspace, &["commit", "--quiet", "-m", "another sample"]);
+    let foreign = git(&workspace, &["rev-parse", "HEAD^{commit}"]);
+    git(
+        &workspace,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("HEAD:refs/heads/{}", branch.as_str()),
+        ],
+    );
+    let error = super::config::ensure_sample_branch(&workspace, &evaluation, &branch, &revision)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, EvalError::Invalid(message)
+            if message.contains(foreign.trim())
+                && message.contains(revision.as_str())
+                && message.contains(&format!("git push origin --delete {}", branch.as_str()))),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_sample_branch_needs_a_readable_origin() {
+    use openengine_cluster_protocol::SourceRevisionId;
+
+    let (_fixture, workspace, origin) = fixture_checkout();
+    let evaluation = document("alpha");
+    let pinned = git(&workspace, &["rev-parse", "HEAD^{commit}"]);
+    let revision = SourceRevisionId::new(pinned.trim()).unwrap();
+    let branch = super::config::sample_target_branch(&evaluation, "stamp", "baseline", 0).unwrap();
+
+    git(&workspace, &["remote", "remove", "origin"]);
+    fs::remove_dir_all(&origin).unwrap();
+    let error = super::config::ensure_sample_branch(&workspace, &evaluation, &branch, &revision)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, EvalError::Invalid(message)
+            if message.contains("cannot read origin for sample target branch")
+                && message.contains(branch.as_str())),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_push_reports_the_branch_it_could_not_create() {
+    use openengine_cluster_protocol::SourceRevisionId;
+
+    let (_fixture, workspace, origin) = fixture_checkout();
+    let evaluation = document("alpha");
+    let pinned = git(&workspace, &["rev-parse", "HEAD^{commit}"]);
+    let revision = SourceRevisionId::new(pinned.trim()).unwrap();
+    let branch = super::config::sample_target_branch(&evaluation, "stamp", "baseline", 0).unwrap();
+
+    // A file where the new reference needs a directory makes the remote refuse it, which is how a
+    // protected or read-only remote fails, without a hook that only some platforms would run.
+    let blocked = origin.join("refs/heads/eval/alpha/baseline");
+    fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+    fs::write(&blocked, "refused\n").unwrap();
+
+    let error = super::config::ensure_sample_branch(&workspace, &evaluation, &branch, &revision)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, EvalError::Invalid(message)
+            if message.contains("cannot create sample target branch")
+                && message.contains(branch.as_str())
+                && message.contains("on origin")),
+        "{error:?}"
+    );
+}
+
 fn stage<'a>(arm: &'a str, sample: u32, stage: super::run::RunStage) -> super::run::StageId<'a> {
     super::run::StageId { arm, sample, stage }
 }
@@ -764,6 +991,7 @@ fn record_sample(stamp: &std::path::Path, recorded: RecordedSample<'_>) {
         &ArmSource {
             branch: None,
             revision: None,
+            target_branch: None,
         },
     )
     .unwrap();
@@ -1035,11 +1263,11 @@ fn the_report_shows_each_sample_and_explains_every_missing_measurement() {
     let report = super::run::report(&summary);
     assert!(report.contains("## Samples"), "{report}");
     assert!(
-        report.contains("| baseline | 0 | succeeded | 2/2 | 1.00 | n/a | n/a |"),
+        report.contains("| baseline | 0 | succeeded | 2/2 | 1.00 | n/a | n/a | n/a |"),
         "{report}"
     );
     assert!(
-        report.contains("| baseline | 1 | succeeded | 1/2 | 0.50 | n/a | n/a |"),
+        report.contains("| baseline | 1 | succeeded | 1/2 | 0.50 | n/a | n/a | n/a |"),
         "{report}"
     );
     assert!(
@@ -1050,6 +1278,72 @@ fn the_report_shows_each_sample_and_explains_every_missing_measurement() {
     assert!(
         !report.contains("Quality | Quality (median) | Score"),
         "{report}"
+    );
+}
+
+#[test]
+fn the_report_names_the_branch_each_sample_delivered_to() {
+    use super::config::ArmSource;
+    use super::run::{SOURCE_ARTIFACT, sample_directory, write_json};
+    use openengine_cluster_protocol::SourceRevisionId;
+
+    let evaluation = judged_document("alpha", 1, json!([{"id": "quality", "weight": 1.0}]));
+    let stamp = TempDir::new().unwrap();
+    record_sample(
+        stamp.path(),
+        RecordedSample {
+            arm: "baseline",
+            sample: 0,
+            result: succeeded("run-b0", None, None),
+            verdicts: &[("quality", true)],
+        },
+    );
+    record_sample(
+        stamp.path(),
+        RecordedSample {
+            arm: "candidate",
+            sample: 0,
+            result: succeeded("run-c0", None, None),
+            verdicts: &[("quality", true)],
+        },
+    );
+    // The branch is recorded evidence of where the work was delivered, so the report reads it from
+    // the sample's source rather than deriving it again from the document.
+    let branch = super::config::sample_target_branch(&evaluation, "stamp", "baseline", 0).unwrap();
+    let source = sample_directory(stamp.path(), "baseline", 0).join(SOURCE_ARTIFACT);
+    std::fs::remove_file(&source).unwrap();
+    write_json(
+        &source,
+        &ArmSource {
+            branch: None,
+            revision: Some(SourceRevisionId::new("a".repeat(40)).unwrap()),
+            target_branch: Some(branch.clone()),
+        },
+    )
+    .unwrap();
+
+    let report = super::run::report(&reduce(&evaluation, stamp.path()));
+    assert!(
+        report.contains(&format!(
+            "| baseline | 0 | succeeded | 1/1 | 1.00 | n/a | n/a | {} |",
+            branch.as_str()
+        )),
+        "{report}"
+    );
+    assert!(
+        report.contains("Target branch"),
+        "the column is named so a reader knows what the value is: {report}"
+    );
+    // `summary.json` is the artifact the operator greps for the branches to clean up, so the
+    // aggregate carries the branch itself rather than only the source record it came from.
+    let summary = serde_json::to_value(reduce(&evaluation, stamp.path())).unwrap();
+    assert_eq!(
+        summary["samples"][0]["targetBranch"],
+        json!(branch.as_str())
+    );
+    assert!(
+        summary["samples"][1].get("targetBranch").is_none(),
+        "a sample that recorded no branch carries none rather than a placeholder"
     );
 }
 
@@ -1067,7 +1361,9 @@ fn the_median_of_an_even_measured_population_averages_the_two_middle_values() {
             source: super::config::ArmSource {
                 branch: None,
                 revision: None,
+                target_branch: None,
             },
+            target_branch: None,
             status: super::run::SampleStatus::Succeeded,
             reason: None,
             verdicts: Vec::new(),

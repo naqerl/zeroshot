@@ -4,6 +4,13 @@
 //! a target. `run` is the one eval command that submits work: every arm's samples go to the eval's
 //! named target, what came back is judged by the eval's judge graph, and the artifacts described in
 //! [`crate::native_v2_eval::run`] are published under a fresh stamp directory.
+//!
+//! Every sample delivers onto a branch of its own, derived from the eval, the arm, the sample and
+//! the stamp. Delivery integrates the branch a run names, so two samples sharing one branch would
+//! hand the second sample the first sample's commits as its base and the comparison would measure a
+//! growing branch instead of the two arms. Every branch a pass may still submit is created at its
+//! sample's pinned revision before the first submission of that pass, so a branch that cannot be
+//! created or has moved stops the pass before anything is measured or spent.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -12,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use openengine_cluster_protocol::{
     HostedRunStatus, HostedRunStatusResult, IdempotencyKey, RunId, RunStatus, RunStatusParams,
-    RunTitle, TerminalResult, TokenUsage,
+    RunTitle, SourceBranchId, TerminalResult, TokenUsage,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -410,6 +417,8 @@ struct SampleTask<'a> {
     arm: &'a EvalArm,
     index: u32,
     source: &'a config::ArmSource,
+    /// The branch this sample's delivery targets, which no other sample shares.
+    target_branch: SourceBranchId,
 }
 
 /// One stage's submission: what to submit, the title it is filed under, and whether the run the
@@ -428,6 +437,7 @@ where
 {
     /// Run every authored sample, stopping at the first detach request.
     async fn run(&mut self) -> Result<(), NativeV2CliError> {
+        self.prepare_sample_branches().await?;
         let document = self.document;
         for arm in &document.arms {
             let source = self.sources.get(&arm.id).cloned().ok_or_else(|| {
@@ -442,11 +452,60 @@ where
                     arm,
                     index,
                     source: &source,
+                    target_branch: config::sample_target_branch(
+                        document,
+                        self.stamp_name,
+                        &arm.id,
+                        index,
+                    )
+                    .map_err(cli_error)?,
                 };
                 self.sample(&task).await?;
                 if self.interrupted {
                     return Ok(());
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Create every branch this pass may still submit, before it submits anything.
+    ///
+    /// A branch that cannot be created, or that already holds another revision, has to stop the
+    /// pass before the first run is admitted: preparing it later would spend the earlier samples'
+    /// runs and their credentials on a pass that cannot finish. A sample whose succeeded result is
+    /// already recorded is the answer of this pass rather than work left to do, so its branch is
+    /// not touched again and a resumed pass leaves the remote alone for everything it reuses.
+    async fn prepare_sample_branches(&self) -> Result<(), NativeV2CliError> {
+        let document = self.document;
+        for arm in &document.arms {
+            let source = self.sources.get(&arm.id).ok_or_else(|| {
+                NativeV2CliError::Local(format!(
+                    "eval {:?} arm {:?} has no resolved source",
+                    document.slug, arm.id
+                ))
+            })?;
+            let revision = source.revision.as_ref().ok_or_else(|| {
+                NativeV2CliError::Local(format!(
+                    "eval {:?} arm {:?} is not pinned to a revision",
+                    document.slug, arm.id
+                ))
+            })?;
+            for index in 0..document.runs_per_arm {
+                let path =
+                    artifacts::sample_directory(self.stamp, &arm.id, index).join(RESULT_ARTIFACT);
+                let measured = artifacts::read_result::<SampleResult>(&path)
+                    .map_err(cli_error)?
+                    .is_some_and(|recorded| recorded.status == SampleStatus::Succeeded);
+                if measured {
+                    continue;
+                }
+                let branch =
+                    config::sample_target_branch(document, self.stamp_name, &arm.id, index)
+                        .map_err(cli_error)?;
+                config::ensure_sample_branch(self.workspace, document, &branch, revision)
+                    .await
+                    .map_err(cli_error)?;
             }
         }
         Ok(())
@@ -496,7 +555,14 @@ where
             // An earlier retry retired the result but stopped before admitting its replacement.
             retry = true;
         }
-        self.publish_sample(task)?;
+        // The pass already created this sample's branch at the arm's pinned revision, so the
+        // sample only has to name it; the arm's own source stays branch-free because it is shared
+        // by every sample of the arm.
+        let source = task
+            .source
+            .clone()
+            .with_target_branch(task.target_branch.clone());
+        self.publish_sample(task, &source)?;
         let input = task.directory.join(INPUT_ARTIFACT);
         let identity = StageIdentity {
             slug: &self.document.slug,
@@ -509,7 +575,7 @@ where
             plan: SampleRun {
                 directory: &task.directory,
                 input: &input,
-                source: task.source,
+                source: &source,
             },
             title: title(self.document, &arm.id, task.index)?,
             adopt: !retry,
@@ -567,10 +633,17 @@ where
     }
 
     /// Publish the artifacts that describe one sample's submission, once.
-    fn publish_sample(&self, task: &SampleTask<'_>) -> Result<(), NativeV2CliError> {
+    ///
+    /// `source` is the sample's own source, which names the branch its delivery targets; the arm's
+    /// pinned source is shared by every sample and deliberately names no branch.
+    fn publish_sample(
+        &self,
+        task: &SampleTask<'_>,
+        source: &config::ArmSource,
+    ) -> Result<(), NativeV2CliError> {
         artifacts::write_json_checked(&task.directory.join(INPUT_ARTIFACT), &self.input)
             .map_err(cli_error)?;
-        artifacts::write_json_checked(&task.directory.join(SOURCE_ARTIFACT), task.source)
+        artifacts::write_json_checked(&task.directory.join(SOURCE_ARTIFACT), source)
             .map_err(cli_error)?;
         artifacts::write_json_checked(&task.directory.join(GRAPH_ARTIFACT), &task.arm.graph)
             .map_err(cli_error)?;
@@ -776,7 +849,11 @@ where
             environment: None,
             input: RunInput::File(plan.input.to_path_buf()),
             repository: None,
-            branch: plan.source.branch.clone(),
+            // A sample delivers onto a branch of its own, created at the arm's pinned revision
+            // before this pass submits anything. The arm's head branch only names where that
+            // revision came from, so it is never the branch a sample integrates, and there is no
+            // fallback to it: a sample source without its own branch cannot be submitted.
+            branch: plan.source.target_branch.clone(),
             revision: plan.source.revision.clone(),
             detach: true,
             validate_only: false,

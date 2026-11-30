@@ -23,6 +23,8 @@ use super::{EvalArm, EvalDocument, EvalError, EvalStore};
 
 const PIN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_GIT_OUTPUT: usize = 64 * 1024;
+/// How much of a failed command's stderr an eval's own error message repeats.
+const MAX_GIT_DIAGNOSTIC: usize = 512;
 
 /// The checkout an eval store belongs to.
 ///
@@ -146,6 +148,24 @@ pub(crate) struct ArmSource {
     pub(crate) branch: Option<SourceBranchId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) revision: Option<SourceRevisionId>,
+    /// The branch this sample's delivery targets, which is not the arm's own head branch.
+    ///
+    /// It is absent from a pinned arm source, because one arm's source is shared by every sample
+    /// and each sample derives its own branch from the stamp it is measured in. It is present in
+    /// the source a sample records, so the evidence says which branch received the delivered work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_branch: Option<SourceBranchId>,
+}
+
+impl ArmSource {
+    /// The same source, submitted so that its delivery targets `branch`.
+    ///
+    /// Pinning keeps the arm source branch-free, so the stamp's record of what was measured stays
+    /// one revision per arm while every sample still delivers onto a branch of its own.
+    pub(crate) fn with_target_branch(mut self, branch: SourceBranchId) -> Self {
+        self.target_branch = Some(branch);
+        self
+    }
 }
 
 /// Read one arm's `head` as the source the target should check out.
@@ -173,11 +193,13 @@ pub(crate) fn arm_source(document: &EvalDocument, arm: &EvalArm) -> Result<ArmSo
         return Ok(ArmSource {
             branch: None,
             revision: Some(SourceRevisionId::new(head).map_err(|_| unusable())?),
+            target_branch: None,
         });
     }
     Ok(ArmSource {
         branch: Some(SourceBranchId::new(head).map_err(|_| unusable())?),
         revision: None,
+        target_branch: None,
     })
 }
 
@@ -211,6 +233,135 @@ pub(crate) async fn pin_arm_source(
     Ok(source)
 }
 
+/// The branch one sample's delivery targets.
+///
+/// Every sample of an arm is submitted from the same pinned revision, and a delivery integrates
+/// its target branch before publishing. A shared target would therefore hand the first sample's
+/// delivered work to the second sample as its base, and the second sample's tree would contain the
+/// first sample's commits: the arms would stop being comparable, and a sample would be judged on
+/// work it never did. Each sample gets its own branch instead.
+///
+/// The name is derived from the stamp, the arm and the sample index rather than stored in the
+/// document. A resumed stamp therefore continues the branches its earlier pass created, and
+/// `--restart`, which starts a new stamp, starts from fresh branches instead of inheriting an
+/// earlier measurement's history. The branch is created by [`ensure_sample_branch`] before the
+/// pass submits anything and is never deleted, not even by `zeroshot eval clean`, because the
+/// target's reviews and merges reference it; a finished eval leaves one branch per sample per
+/// stamp on the remote.
+///
+/// The three components are checked one by one so a refusal can name the value that cannot be a
+/// branch component, and the composed name is checked separately because three usable components
+/// can still exceed the 255 bytes a Git branch name has. Renaming the eval is the only fix for a
+/// slug that cannot be a component, so the error never advises `--stamp` for it.
+pub(crate) fn sample_target_branch(
+    document: &EvalDocument,
+    stamp: &str,
+    arm: &str,
+    sample: u32,
+) -> Result<SourceBranchId, EvalError> {
+    let slug = document.slug.as_str();
+    for (kind, value) in [("slug", slug), ("arm id", arm)] {
+        SourceBranchId::new(value.to_owned()).map_err(|_| {
+            EvalError::Invalid(format!(
+                "eval {slug:?} cannot name the target branch of its sample {sample}: the \
+                 {kind} {value:?} cannot be a Git branch component, so no sample branch can be \
+                 built from it; rename it in the eval document",
+            ))
+        })?;
+    }
+    SourceBranchId::new(stamp.to_owned()).map_err(|_| {
+        EvalError::Invalid(format!(
+            "eval {slug:?} cannot name the target branch of sample {sample} of arm {arm:?}: the \
+             stamp {stamp:?} cannot be a Git branch component; pass --stamp with a name that is \
+             one",
+        ))
+    })?;
+    let name = format!("eval/{slug}/{arm}/{sample}-{stamp}");
+    SourceBranchId::new(name.clone()).map_err(|_| {
+        EvalError::Invalid(format!(
+            "eval {slug:?} cannot name the target branch of sample {sample} of arm {arm:?}: \
+             {name:?} is {} bytes and a Git branch name has 255; shorten the eval slug, the arm \
+             id or the stamp",
+            name.len(),
+        ))
+    })
+}
+
+/// Create one sample's target branch on `origin` at the arm's pinned revision.
+///
+/// A sample's delivery integrates its target branch before publishing, so the branch has to exist
+/// before the sample is submitted. Creating it here rather than teaching delivery to create a
+/// missing base keeps that fallback out of ordinary runs, where a mistyped branch should fail
+/// loudly instead of silently branching from nothing. `origin` is the remote the arm heads are
+/// resolved from, so a sample is always delivered onto a branch of the repository it was pinned
+/// from.
+///
+/// A branch that already holds the pinned revision is accepted, which is what lets a resumed stamp
+/// and a repeated sample reuse it. One that holds anything else is refused by name: overwriting it
+/// would discard the evidence of another measurement, and reusing it would hand this sample a base
+/// it never agreed to.
+pub(crate) async fn ensure_sample_branch(
+    workspace: &Path,
+    document: &EvalDocument,
+    branch: &SourceBranchId,
+    revision: &SourceRevisionId,
+) -> Result<(), EvalError> {
+    let name = branch.as_str();
+    let revision = revision.as_str();
+    let reference = format!("refs/heads/{name}");
+    let listing = git_command(workspace, &["ls-remote", "--heads", "origin", &reference])
+        .await
+        .map_err(|error| {
+            EvalError::Invalid(format!(
+                "eval {:?} cannot read origin for sample target branch {name:?}: {error}",
+                document.slug
+            ))
+        })?;
+    if let Some(existing) = listing.split_whitespace().next() {
+        if existing == revision {
+            return Ok(());
+        }
+        return Err(EvalError::Invalid(format!(
+            "eval {:?} sample target branch {name:?} already points at {existing} instead of the \
+             pinned revision {revision}; a sample never delivers onto another sample's commits: \
+             delete it with `git push origin --delete {name}`, or pass --restart to measure a new \
+             stamp",
+            document.slug
+        )));
+    }
+    // A branch only the remote has leaves the pinned commit out of this checkout, and a push
+    // cannot send an object it does not have.
+    let commit = format!("{revision}^{{commit}}");
+    if git(workspace, &["rev-parse", "--verify", &commit])
+        .await
+        .is_none()
+    {
+        git_command(
+            workspace,
+            &["fetch", "--quiet", "--no-tags", "origin", revision],
+        )
+        .await
+        .map_err(|error| {
+            EvalError::Invalid(format!(
+                "eval {:?} cannot fetch pinned revision {revision} for sample target branch \
+                     {name:?}: {error}",
+                document.slug
+            ))
+        })?;
+    }
+    let refspec = format!("{revision}:refs/heads/{name}");
+    git_command(workspace, &["push", "origin", &refspec])
+        .await
+        .map_err(|error| {
+            EvalError::Invalid(format!(
+                "eval {:?} cannot create sample target branch {name:?} at {revision} on origin: \
+                 {error}",
+                document.slug
+            ))
+        })?;
+    Ok(())
+}
+
 fn is_object_id(head: &str) -> bool {
     matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -233,7 +384,12 @@ async fn resolve_branch(workspace: &Path, branch: &str) -> Option<SourceRevision
     SourceRevisionId::new(revision).ok()
 }
 
-async fn git(workspace: &Path, args: &[&str]) -> Option<String> {
+/// Run one bounded Git command and keep what it printed.
+///
+/// [`git`] only answers what a successful command printed, which is all pinning needs. A command
+/// whose failure becomes a named eval error has to say why it failed, so the same launch runs here
+/// and its stderr is bounded into a diagnostic instead of being dropped.
+async fn git_command(workspace: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new(
         std::env::var_os("ZEROSHOT_TARGET_GIT_PROGRAM").unwrap_or_else(|| "git".into()),
     );
@@ -252,12 +408,51 @@ async fn git(workspace: &Path, args: &[&str]) -> Option<String> {
     }
     let output = tokio::time::timeout(PIN_TIMEOUT, command.output())
         .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() || output.stdout.len() > MAX_GIT_OUTPUT {
-        return None;
+        .map_err(|_| format!("git {args:?} did not finish in time"))?
+        .map_err(|error| format!("git {args:?} could not start: {error}"))?;
+    if !output.status.success() {
+        return Err(git_diagnostic(&output.stderr, output.status.code()));
     }
-    String::from_utf8(output.stdout).ok()
+    if output.stdout.len() > MAX_GIT_OUTPUT {
+        return Err(format!("git {args:?} printed too much output"));
+    }
+    String::from_utf8(output.stdout).map_err(|_| format!("git {args:?} printed non-UTF-8 output"))
+}
+
+async fn git(workspace: &Path, args: &[&str]) -> Option<String> {
+    git_command(workspace, args).await.ok()
+}
+
+/// Bound one failed command's stderr into an error message an author can act on.
+fn git_diagnostic(stderr: &[u8], code: Option<i32>) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let text = text
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let text = text.trim();
+    let mut bounded = String::new();
+    for character in text.chars() {
+        if bounded.len() + character.len_utf8() > MAX_GIT_DIAGNOSTIC {
+            break;
+        }
+        bounded.push(character);
+    }
+    let status = match code {
+        Some(code) => format!("exit status {code}"),
+        None => "no exit status".to_owned(),
+    };
+    if bounded.is_empty() {
+        status
+    } else {
+        format!("{status}: {bounded}")
+    }
 }
 
 /// Build the runtime that judges one sample.
