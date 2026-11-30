@@ -29,6 +29,8 @@ use thiserror::Error;
 
 #[path = "native_v2_eval/config.rs"]
 pub(crate) mod config;
+#[path = "native_v2_eval/pricing.rs"]
+pub(crate) mod pricing;
 #[path = "native_v2_eval/run.rs"]
 pub(crate) mod run;
 
@@ -54,6 +56,9 @@ pub(crate) const EVAL_JUDGE_WORKER_REF: &str = "builtin.eval.judge@1";
 pub(crate) const EVAL_JUDGE_ATTEMPTS: u64 = 1;
 
 const MAX_ID_BYTES: usize = 128;
+
+/// Longest catalog URL an eval may price from; a URL is not an identifier.
+const MAX_SOURCE_BYTES: usize = 2048;
 
 /// One self-contained eval document.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -121,6 +126,69 @@ pub struct EvalScoring {
     /// Optional arm compared against the baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<String>,
+    /// Optional pricing, so samples can be compared by cost as well as by time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<EvalPricing>,
+    /// Optional weighting of time against cost in the reported efficiency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency: Option<EvalEfficiency>,
+}
+
+/// Where each runtime model identifier is priced.
+///
+/// A model identifier is opaque provider-owned text, so the catalog entry that prices it is
+/// declared here instead of being derived from the identifier.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct EvalPricing {
+    /// Catalog URL to fetch instead of models.dev, so a mirror or a pinned copy can be used.
+    ///
+    /// The URL is recorded with the prices it produced, so the report names the evidence it used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Catalog reference for each runtime model identifier, as `provider/model`.
+    ///
+    /// The catalog is fetched once per stamp and recorded with the samples it prices; a model this
+    /// map does not name is left unpriced rather than guessed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, String>,
+}
+
+impl EvalPricing {
+    /// The catalog to fetch: the declared override, or models.dev when the eval names none.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        self.source.as_deref().unwrap_or(pricing::PRICING_SOURCE)
+    }
+}
+
+/// Relative importance of time and cost in an arm's efficiency.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct EvalEfficiency {
+    /// Exponent applied to the time ratio. Defaults to 0.5.
+    #[serde(default = "default_efficiency_weight")]
+    pub time: f64,
+    /// Exponent applied to the cost ratio. Defaults to 0.5.
+    #[serde(default = "default_efficiency_weight")]
+    pub cost: f64,
+}
+
+impl Default for EvalEfficiency {
+    fn default() -> Self {
+        Self {
+            time: default_efficiency_weight(),
+            cost: default_efficiency_weight(),
+        }
+    }
+}
+
+impl EvalEfficiency {
+    /// The two exponents as one pair, in the order the efficiency formula applies them.
+    #[must_use]
+    pub const fn weights(&self) -> (f64, f64) {
+        (self.time, self.cost)
+    }
 }
 
 /// One weighted scoring criterion.
@@ -457,6 +525,48 @@ impl EvalDocument {
                 "scoring baseline and candidate must name different arms".to_owned(),
             ));
         }
+        if let Some(pricing) = &self.scoring.pricing {
+            if let Some(source) = &pricing.source {
+                validate_pricing_source(source)?;
+            }
+            for (model, reference) in &pricing.models {
+                if model.trim().is_empty() || model.chars().any(char::is_control) {
+                    return Err(EvalError::Invalid(format!(
+                        "scoring pricing names model {model:?}, which is not a model identifier"
+                    )));
+                }
+                if reference.len() > MAX_ID_BYTES {
+                    return Err(EvalError::Invalid(format!(
+                        "scoring pricing reference {reference:?} must be at most {MAX_ID_BYTES} \
+                         bytes"
+                    )));
+                }
+                let mut parts = reference.split('/');
+                let vendor = parts.next().unwrap_or_default();
+                if vendor.is_empty()
+                    || parts.next().is_none_or(str::is_empty)
+                    || reference.chars().any(char::is_control)
+                {
+                    return Err(EvalError::Invalid(format!(
+                        "scoring pricing reference {reference:?} must be a \"<provider>/<model>\" \
+                         catalog reference"
+                    )));
+                }
+            }
+        }
+        if let Some(efficiency) = &self.scoring.efficiency {
+            let (time, cost) = efficiency.weights();
+            if !time.is_finite() || time < 0.0 || !cost.is_finite() || cost < 0.0 {
+                return Err(EvalError::Invalid(
+                    "scoring efficiency weights must be finite and not negative".to_owned(),
+                ));
+            }
+            if time == 0.0 && cost == 0.0 {
+                return Err(EvalError::Invalid(
+                    "scoring efficiency must weight time or cost".to_owned(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -502,6 +612,10 @@ const fn default_weight() -> f64 {
     1.0
 }
 
+const fn default_efficiency_weight() -> f64 {
+    0.5
+}
+
 fn validate_slug(slug: &str) -> Result<(), EvalError> {
     match identifier_problem(slug) {
         Some(reason) => Err(EvalError::InvalidSlug {
@@ -517,6 +631,34 @@ fn validate_identifier(kind: &str, value: &str) -> Result<(), EvalError> {
         Some(reason) => Err(EvalError::Invalid(format!("{kind} {value:?} {reason}"))),
         None => Ok(()),
     }
+}
+
+/// Check the catalog URL an eval prices from.
+///
+/// Only HTTPS is accepted, because the fetch is the one outbound request an eval makes and a
+/// scheme it cannot speak would fail every pass instead of once.
+fn validate_pricing_source(source: &str) -> Result<(), EvalError> {
+    if source.trim().is_empty() {
+        return Err(EvalError::Invalid(
+            "scoring pricing source must not be empty".to_owned(),
+        ));
+    }
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(EvalError::Invalid(format!(
+            "scoring pricing source {source:?} must be at most {MAX_SOURCE_BYTES} bytes"
+        )));
+    }
+    if source.trim() != source {
+        return Err(EvalError::Invalid(format!(
+            "scoring pricing source {source:?} must not have surrounding whitespace"
+        )));
+    }
+    if source.chars().any(char::is_control) || !source.starts_with("https://") {
+        return Err(EvalError::Invalid(format!(
+            "scoring pricing source {source:?} must be an https URL"
+        )));
+    }
+    Ok(())
 }
 
 fn identifier_problem(value: &str) -> Option<&'static str> {

@@ -11,6 +11,7 @@
 //! runs/<slug>/<stamp>/<arm>-<sample>/judge/result.json
 //! runs/<slug>/<stamp>/graph.json
 //! runs/<slug>/<stamp>/runtime.json
+//! runs/<slug>/<stamp>/pricing.json
 //! runs/<slug>/<stamp>/report.md
 //! runs/<slug>/summary.json
 //! ```
@@ -25,19 +26,20 @@
 //! The types here are the artifact schema; [`crate::native_v2_cli::execution::eval`] owns the
 //! submission, polling, and file publication that fills them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use openengine_cluster_protocol::TokenUsage;
+use openengine_cluster_protocol::{NodeRuntimeBinding, TokenCount, TokenUsage};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::config::ArmSource;
-use super::{EvalArm, EvalCriterion, EvalDocument, EvalError};
+use super::pricing::PricingSnapshot;
+use super::{EvalArm, EvalCriterion, EvalDocument, EvalEfficiency, EvalError};
 
 /// File name of the input a sample was submitted with.
 pub(crate) const INPUT_ARTIFACT: &str = "input.json";
@@ -59,6 +61,8 @@ pub(crate) const RUNTIME_ARTIFACT: &str = "runtime.json";
 pub(crate) const REPORT_ARTIFACT: &str = "report.md";
 /// File name of the aggregate the store keeps for the newest run.
 pub(crate) const SUMMARY_ARTIFACT: &str = "summary.json";
+/// File name of the prices this stamp's samples were costed at.
+pub(crate) const PRICING_ARTIFACT: &str = "pricing.json";
 /// File name of the journal that makes a stamp resumable.
 pub(crate) const RESUME_ARTIFACT: &str = "resume.json";
 
@@ -156,14 +160,18 @@ pub struct SampleSummary {
     /// Run-wide provider usage this sample reported, so cost can be priced from it later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// Cost in US dollars at this stamp's recorded prices; absent when it cannot be priced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 /// Per-arm totals computed from the recorded evidence.
 ///
 /// The raw counts keep their all-sample meaning, so a reader can always see how much of the arm
 /// they were computed from. `score` and `scoreMedian` describe every sample that recorded a
-/// verdict, while `measured` counts the samples that also recorded time: that smaller population is
-/// the one the time figures describe, and it is never mixed with the scored population.
+/// verdict, while `measured` counts the samples that also recorded time and `priced` the samples
+/// that also recorded cost. Those smaller populations are the ones the time, cost, token and
+/// efficiency figures describe, and they are never mixed with the scored population.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ArmSummary {
@@ -188,6 +196,44 @@ pub struct ArmSummary {
     /// Median duration in milliseconds over the measured samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms_median: Option<f64>,
+    /// The one model identifier this arm ran, so a missing price can name it.
+    ///
+    /// Absent when the arm ran several models or none, which `models` distinguishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Distinct provider and model pairs this arm's nodes named.
+    ///
+    /// A model identifier is opaque, so the same identifier under two providers is two rates. An
+    /// arm that ran several is left unpriced instead of being priced at one of them.
+    #[serde(default)]
+    pub models: u32,
+    /// Samples that recorded quality, time and cost together.
+    #[serde(default)]
+    pub priced: u32,
+    /// Mean cost in US dollars over the priced samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd_mean: Option<f64>,
+    /// Median cost in US dollars over the priced samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd_median: Option<f64>,
+    /// Quality gained per unit of time and cost against the baseline; `1` is the baseline itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency_mean: Option<f64>,
+    /// The same ratio over the median population.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency_median: Option<f64>,
+    /// Samples that recorded quality, time and complete run-wide usage together.
+    ///
+    /// Usage is not a price: a sample whose model has no price still contributes its tokens, so this
+    /// is the measured population narrowed by usage rather than by cost.
+    #[serde(default)]
+    pub tokens: u32,
+    /// Mean token total over the samples that recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_mean: Option<f64>,
+    /// Median token total over the same samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_median: Option<f64>,
 }
 
 /// The aggregate one eval run publishes as `summary.json`.
@@ -202,6 +248,18 @@ pub struct RunSummary {
     /// Arm every efficiency figure is normalized against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<String>,
+    /// The prices this stamp costed its samples at; absent when no price was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<PricingSnapshot>,
+    /// The exponents the efficiency figures were computed with.
+    #[serde(default)]
+    pub efficiency: EvalEfficiency,
+    /// Catalog reference this eval declared for each runtime model identifier.
+    ///
+    /// Recorded beside the prices so the report names the mapping it priced instead of re-reading
+    /// the eval document.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, String>,
     pub arms: Vec<ArmSummary>,
     pub samples: Vec<SampleSummary>,
     /// Whether the run stopped early, so it covers fewer samples than the eval's `runsPerArm`.
@@ -674,6 +732,29 @@ pub(crate) fn stamp_incomplete(stamp: &Path, document: &EvalDocument) -> Result<
     Ok(false)
 }
 
+/// The prices this stamp costed its samples at.
+///
+/// A stamp fetches the catalog once and records what it found, so every later pass reduces the same
+/// evidence to the same cost. A fetch that fails records nothing and leaves cost unmeasured; the
+/// eval continues, and a later pass tries again.
+pub(crate) async fn prices(
+    document: &EvalDocument,
+    stamp: &Path,
+) -> Result<Option<PricingSnapshot>, EvalError> {
+    let path = stamp.join(PRICING_ARTIFACT);
+    if let Some(recorded) = read_result::<PricingSnapshot>(&path)? {
+        return Ok(Some(recorded));
+    }
+    let Some(pricing) = &document.scoring.pricing else {
+        return Ok(None);
+    };
+    let Ok(snapshot) = super::pricing::fetch(pricing.source(), &pricing.models).await else {
+        return Ok(None);
+    };
+    write_json_checked(&path, &snapshot)?;
+    Ok(Some(snapshot))
+}
+
 /// Read every declared sample's evidence, reducing each exactly once in document order.
 ///
 /// The returned flag is true when every declared sample reached terminal evidence, so a resumed
@@ -745,6 +826,9 @@ pub(crate) fn sample_summary(
         score,
         duration_ms: result.duration_ms,
         usage: result.usage,
+        // Pricing happens once for the whole stamp, so the per-sample reduction stays the same
+        // whether the samples were just measured or are being re-read by a later pass.
+        cost_usd: None,
     }
 }
 
@@ -924,57 +1008,96 @@ pub(crate) fn verdicts(
     Ok(unique)
 }
 
+/// Everything one reduction needs besides the recorded evidence itself.
+#[derive(Clone, Copy)]
+pub(crate) struct SummaryRequest<'a> {
+    pub document: &'a EvalDocument,
+    pub stamp: &'a str,
+    pub target: &'a str,
+    pub pricing: Option<&'a PricingSnapshot>,
+}
+
 /// Aggregate every recorded sample into the summary the run publishes.
+///
+/// Cost is priced here, once, from the prices this stamp recorded, so a resumed pass reduces the
+/// same evidence to the same numbers without fetching anything.
 pub(crate) fn summarize(
-    document: &EvalDocument,
-    stamp: &str,
-    target: &str,
-    samples: Vec<SampleSummary>,
+    request: SummaryRequest<'_>,
+    mut samples: Vec<SampleSummary>,
 ) -> RunSummary {
-    let arms = document
+    let SummaryRequest {
+        document,
+        stamp,
+        target,
+        pricing,
+    } = request;
+    let models = document
         .arms
         .iter()
-        .map(|arm| {
-            let recorded = samples
-                .iter()
-                .filter(|sample| sample.arm == arm.id)
-                .collect::<Vec<_>>();
-            let succeeded = recorded
-                .iter()
-                .filter(|sample| sample.status == SampleStatus::Succeeded)
-                .count();
-            let verdicts = recorded
-                .iter()
-                .flat_map(|sample| sample.verdicts.iter())
-                .collect::<Vec<_>>();
-            let passed = verdicts.iter().filter(|verdict| verdict.pass).count();
-            // Quality describes every sample that recorded a verdict; time describes the smaller
-            // population that also recorded it, and the two are never mixed.
-            let scored = recorded
-                .iter()
-                .filter_map(|sample| sample.score)
-                .collect::<Vec<_>>();
-            let measured = recorded
-                .iter()
-                .filter(|sample| sample.score.is_some() && sample.duration_ms.is_some())
-                .collect::<Vec<_>>();
-            let durations = measured
-                .iter()
-                .filter_map(|sample| sample.duration_ms)
-                .map(|milliseconds| milliseconds as f64)
-                .collect::<Vec<_>>();
+        .map(|arm| (arm.id.clone(), arm_models(arm)))
+        .collect::<BTreeMap<_, _>>();
+    let references = document
+        .scoring
+        .pricing
+        .as_ref()
+        .map(|pricing| &pricing.models);
+    for sample in &mut samples {
+        let reference = references.and_then(|references| {
+            let model = sole_model(models.get(&sample.arm)?)?;
+            references.get(model)
+        });
+        sample.cost_usd = match (pricing, reference, sample.usage.as_ref()) {
+            (Some(pricing), Some(reference), Some(usage)) => pricing.cost(reference, usage),
+            _ => None,
+        };
+    }
+    let totals = document
+        .arms
+        .iter()
+        .map(|arm| arm_totals(arm, &samples))
+        .collect::<Vec<_>>();
+    let baseline = document
+        .scoring
+        .baseline
+        .as_ref()
+        .and_then(|baseline| totals.iter().find(|total| &total.id == baseline));
+    let weights = document.scoring.efficiency.unwrap_or_default().weights();
+    let arms = totals
+        .iter()
+        .map(|total| {
+            let measured = figure(&total.measured);
+            let measured_median = median_figure(&total.measured);
+            let priced = figure(&total.priced);
+            let priced_median = median_figure(&total.priced);
+            let reference = baseline
+                .map(|baseline| (figure(&baseline.priced), median_figure(&baseline.priced)));
+            let arm_models = models.get(&total.id);
             ArmSummary {
-                id: arm.id.clone(),
-                samples: u32::try_from(recorded.len()).unwrap_or(u32::MAX),
-                succeeded: u32::try_from(succeeded).unwrap_or(u32::MAX),
-                failed: u32::try_from(recorded.len().saturating_sub(succeeded)).unwrap_or(u32::MAX),
-                verdicts: u32::try_from(verdicts.len()).unwrap_or(u32::MAX),
-                passed: u32::try_from(passed).unwrap_or(u32::MAX),
-                score: mean(&scored),
-                score_median: median(&scored),
-                measured: u32::try_from(measured.len()).unwrap_or(u32::MAX),
-                duration_ms_mean: mean(&durations),
-                duration_ms_median: median(&durations),
+                id: total.id.clone(),
+                samples: total.samples,
+                succeeded: total.succeeded,
+                failed: total.failed,
+                verdicts: total.verdicts,
+                passed: total.passed,
+                score: mean(&total.quality),
+                score_median: median(&total.quality),
+                measured: count(total.measured.durations.len()),
+                duration_ms_mean: measured.time,
+                duration_ms_median: measured_median.time,
+                model: arm_models
+                    .and_then(|models| sole_model(models))
+                    .map(str::to_owned),
+                models: arm_models.map_or(0, |models| count(models.len())),
+                priced: count(total.priced.cost.len()),
+                cost_usd_mean: priced.cost,
+                cost_usd_median: priced_median.cost,
+                efficiency_mean: reference
+                    .and_then(|(baseline, _)| efficiency(priced, baseline, weights)),
+                efficiency_median: reference
+                    .and_then(|(_, baseline)| efficiency(priced_median, baseline, weights)),
+                tokens: count(total.tokens.len()),
+                tokens_mean: mean(&total.tokens),
+                tokens_median: median(&total.tokens),
             }
         })
         .collect();
@@ -984,10 +1107,213 @@ pub(crate) fn summarize(
         target: target.to_owned(),
         judge: document.judge.as_ref().map(|judge| judge.template.clone()),
         baseline: document.scoring.baseline.clone(),
+        pricing: pricing.cloned(),
+        efficiency: EvalEfficiency {
+            time: weights.0,
+            cost: weights.1,
+        },
+        models: document
+            .scoring
+            .pricing
+            .as_ref()
+            .map(|pricing| pricing.models.clone())
+            .unwrap_or_default(),
         arms,
         samples,
         interrupted: false,
     }
+}
+
+/// The population one arm's mean and median figures describe, kept as the values themselves so a
+/// mean and a median of the same population cannot be computed over different samples.
+struct ArmPopulation {
+    quality: Vec<f64>,
+    durations: Vec<f64>,
+    cost: Vec<f64>,
+}
+
+impl ArmPopulation {
+    fn new<'a>(samples: impl Iterator<Item = &'a SampleSummary>) -> Self {
+        let mut population = Self {
+            quality: Vec::new(),
+            durations: Vec::new(),
+            cost: Vec::new(),
+        };
+        for sample in samples {
+            if let Some(quality) = sample.score {
+                population.quality.push(quality);
+            }
+            if let Some(duration) = sample.duration_ms {
+                population.durations.push(duration as f64);
+            }
+            if let Some(cost) = sample.cost_usd {
+                population.cost.push(cost);
+            }
+        }
+        population
+    }
+}
+
+/// One arm's recorded samples, counted and grouped into the populations the report describes.
+struct ArmTotals {
+    id: String,
+    samples: u32,
+    succeeded: u32,
+    failed: u32,
+    verdicts: u32,
+    passed: u32,
+    quality: Vec<f64>,
+    measured: ArmPopulation,
+    priced: ArmPopulation,
+    tokens: Vec<f64>,
+}
+
+fn arm_totals(arm: &EvalArm, samples: &[SampleSummary]) -> ArmTotals {
+    let recorded = samples
+        .iter()
+        .filter(|sample| sample.arm == arm.id)
+        .collect::<Vec<_>>();
+    let succeeded = recorded
+        .iter()
+        .filter(|sample| sample.status == SampleStatus::Succeeded)
+        .count();
+    let verdicts = recorded
+        .iter()
+        .flat_map(|sample| sample.verdicts.iter())
+        .collect::<Vec<_>>();
+    let passed = verdicts.iter().filter(|verdict| verdict.pass).count();
+    // Quality describes every sample that recorded a verdict. Time describes the smaller population
+    // that also recorded it, and cost the smaller population that also recorded a price. The three
+    // are never mixed.
+    let measured = ArmPopulation::new(
+        recorded
+            .iter()
+            .copied()
+            .filter(|sample| sample.score.is_some() && sample.duration_ms.is_some()),
+    );
+    let priced = ArmPopulation::new(recorded.iter().copied().filter(|sample| {
+        sample.score.is_some() && sample.duration_ms.is_some() && sample.cost_usd.is_some()
+    }));
+    // Usage is measured, not priced, so a token total does not depend on whether the arm's model has
+    // a price. An incomplete total is left out rather than published as an undercount.
+    let tokens = recorded
+        .iter()
+        .filter(|sample| sample.score.is_some() && sample.duration_ms.is_some())
+        .filter_map(|sample| sample.usage.as_ref())
+        .filter(|usage| usage.complete)
+        .map(token_total)
+        .collect();
+    ArmTotals {
+        id: arm.id.clone(),
+        samples: count(recorded.len()),
+        succeeded: count(succeeded),
+        failed: count(recorded.len().saturating_sub(succeeded)),
+        verdicts: count(verdicts.len()),
+        passed: count(passed),
+        quality: recorded.iter().filter_map(|sample| sample.score).collect(),
+        measured,
+        priced,
+        tokens,
+    }
+}
+
+/// One population's quality, time and cost, each absent when it recorded none.
+#[derive(Clone, Copy, Default)]
+struct Figure {
+    quality: Option<f64>,
+    time: Option<f64>,
+    cost: Option<f64>,
+}
+
+/// The figures one population reports, so its mean and its median never describe different samples.
+fn figure(population: &ArmPopulation) -> Figure {
+    Figure {
+        quality: mean(&population.quality),
+        time: mean(&population.durations),
+        cost: mean(&population.cost),
+    }
+}
+
+/// The same figures over the median of each measured value.
+fn median_figure(population: &ArmPopulation) -> Figure {
+    Figure {
+        quality: median(&population.quality),
+        time: median(&population.durations),
+        cost: median(&population.cost),
+    }
+}
+
+/// Normalized efficiency: quality gained per unit of time and cost, relative to the baseline.
+///
+/// A baseline sample of its own arm scores exactly `1`. Any missing or nonpositive reference term
+/// leaves the ratio unknown rather than dividing by it, and so does a missing term of the arm being
+/// compared, because a ratio of two different populations would report a gain nothing measured.
+fn efficiency(current: Figure, baseline: Figure, weights: (f64, f64)) -> Option<f64> {
+    let quality = current.quality?;
+    let time = current.time?;
+    let cost = current.cost?;
+    let reference_quality = baseline.quality?;
+    let reference_time = baseline.time?;
+    let reference_cost = baseline.cost?;
+    if reference_quality <= 0.0 || reference_time <= 0.0 || reference_cost <= 0.0 {
+        return None;
+    }
+    let value = (quality / reference_quality)
+        / ((time / reference_time).powf(weights.0) * (cost / reference_cost).powf(weights.1));
+    value.is_finite().then_some(value)
+}
+
+/// Every provider and model pair an arm's model-bearing nodes ran.
+///
+/// A run reports usage for the whole run, so a sample can be priced only when one rate describes
+/// everything it ran. The provider is part of that rate: a model identifier is opaque, so the same
+/// identifier under two providers is two prices. An arm that mixes pairs is left unpriced instead
+/// of being priced at one of them, and the report names that reason.
+fn arm_models(arm: &EvalArm) -> BTreeSet<(String, String)> {
+    let mut models = BTreeSet::new();
+    for binding in arm.runtime.nodes.values() {
+        match binding {
+            NodeRuntimeBinding::Agent { lane, model, .. } => {
+                let provider = lane
+                    .as_ref()
+                    .map_or(arm.runtime.provider.as_str(), |lane| lane.provider_name());
+                models.insert((provider.to_owned(), model.as_str().to_owned()));
+            }
+            NodeRuntimeBinding::Decision { model, .. } => {
+                models.insert((
+                    arm.runtime.provider.as_str().to_owned(),
+                    model.as_str().to_owned(),
+                ));
+            }
+            NodeRuntimeBinding::Script { .. }
+            | NodeRuntimeBinding::Request {}
+            | NodeRuntimeBinding::CommentDelivery { .. }
+            | NodeRuntimeBinding::GitDelivery { .. } => {}
+        }
+    }
+    models
+}
+
+/// The one model identifier an arm ran, or `None` when it ran none or several.
+fn sole_model(models: &BTreeSet<(String, String)>) -> Option<&str> {
+    if models.len() != 1 {
+        return None;
+    }
+    models.iter().next().map(|(_, model)| model.as_str())
+}
+
+/// Every counter one sample's usage reported, so its cost figure has its evidence beside it.
+fn token_total(usage: &TokenUsage) -> f64 {
+    let counter = |tokens: Option<TokenCount>| tokens.map_or(0, TokenCount::get);
+    let total = u128::from(usage.input_tokens.get())
+        + u128::from(usage.output_tokens.get())
+        + u128::from(counter(usage.cache_read_input_tokens))
+        + u128::from(counter(usage.cache_creation_input_tokens));
+    total as f64
+}
+
+fn count(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 /// Mean of the recorded values; `None` when nothing was recorded.
@@ -1053,7 +1379,60 @@ pub(crate) fn report(summary: &RunSummary) -> String {
     if let Some(baseline) = &summary.baseline {
         let _ = writeln!(report, "- Baseline: `{baseline}`");
     }
-    let _ = writeln!(report);
+    if let Some(pricing) = &summary.pricing {
+        let _ = writeln!(
+            report,
+            "- Prices: `{}` fetched at {} (Unix epoch milliseconds)",
+            pricing.source, pricing.fetched_at
+        );
+    }
+    if !summary.models.is_empty() {
+        let _ = writeln!(report, "- Mapped models: {}", mapped_models(summary));
+    }
+    if summary.pricing.is_some() {
+        let _ = writeln!(
+            report,
+            "- Efficiency: quality / (time^{} * cost^{}) against the baseline",
+            summary.efficiency.time, summary.efficiency.cost
+        );
+    }
+    report.push('\n');
+    let _ = writeln!(report, "## Definitions");
+    report.push('\n');
+    let _ = writeln!(
+        report,
+        "- Quality (Q): a sample's weighted pass rate over the eval's criteria, counting only the \
+         first verdict for each declared criterion and treating a criterion the judge omitted as not \
+         passed."
+    );
+    let _ = writeln!(
+        report,
+        "- Time (T): seconds from claiming a sample's run to observing its terminal record, so the \
+         target's queue time is included."
+    );
+    let _ = writeln!(
+        report,
+        "- Cost (C): US dollars for a sample's run-wide provider usage at the prices this stamp \
+         recorded, with the judge's own run excluded."
+    );
+    let _ = writeln!(
+        report,
+        "- Efficiency (Eff): an arm's quality divided by its time and cost ratios to the baseline, \
+         each raised to the configured exponent, so the baseline itself scores 1.00."
+    );
+    let _ = writeln!(
+        report,
+        "- Tokens: the input, output, cache-read and cache-write tokens a sample's run reported, \
+         with the judge's own run excluded."
+    );
+    report.push('\n');
+    let _ = writeln!(report, "## Counts");
+    report.push('\n');
+    let _ = writeln!(
+        report,
+        "Every declared sample is counted here, whether or not it was scored, measured or priced."
+    );
+    report.push('\n');
     let _ = writeln!(
         report,
         "| Arm | Samples | Succeeded | Failed | Passed | Verdicts | Quality | Quality (median) |"
@@ -1078,18 +1457,42 @@ pub(crate) fn report(summary: &RunSummary) -> String {
     report.push('\n');
     let _ = writeln!(
         report,
-        "| Arm | Scored | Measured | Time (s, mean) | Time (s, median) |"
+        "| Arm | Scored | Measured | Priced | Tokens (n) | Time (s, mean) | Time (s, median) | \
+         Cost (USD, mean) | Cost (USD, median) | Tokens (mean) | Tokens (median) |"
     );
-    let _ = writeln!(report, "| --- | --- | --- | --- | --- |");
+    let _ = writeln!(
+        report,
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+    );
     for arm in &summary.arms {
         let _ = writeln!(
             report,
-            "| {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             arm.id,
             scored_samples(summary, &arm.id),
             arm.measured,
+            arm.priced,
+            arm.tokens,
             seconds(arm.duration_ms_mean),
             seconds(arm.duration_ms_median),
+            usd(arm.cost_usd_mean),
+            usd(arm.cost_usd_median),
+            token_count(arm.tokens_mean),
+            token_count(arm.tokens_median),
+        );
+    }
+    report.push('\n');
+    let _ = writeln!(report, "## Efficiency");
+    report.push('\n');
+    let _ = writeln!(report, "| Arm | Efficiency (mean) | Efficiency (median) |");
+    let _ = writeln!(report, "| --- | --- | --- |");
+    for arm in &summary.arms {
+        let _ = writeln!(
+            report,
+            "| {} | {} | {} |",
+            arm.id,
+            ratio(arm.efficiency_mean),
+            ratio(arm.efficiency_median),
         );
     }
     report.push('\n');
@@ -1097,9 +1500,9 @@ pub(crate) fn report(summary: &RunSummary) -> String {
     report.push('\n');
     let _ = writeln!(
         report,
-        "| Arm | Sample | Status | Passed/Verdicts | Quality | Time (s) |"
+        "| Arm | Sample | Status | Passed/Verdicts | Quality | Time (s) | Cost (USD) |"
     );
-    let _ = writeln!(report, "| --- | --- | --- | --- | --- | --- |");
+    let _ = writeln!(report, "| --- | --- | --- | --- | --- | --- | --- |");
     for sample in &summary.samples {
         let passed = sample
             .verdicts
@@ -1108,7 +1511,7 @@ pub(crate) fn report(summary: &RunSummary) -> String {
             .count();
         let _ = writeln!(
             report,
-            "| {} | {} | {} | {}/{} | {} | {} |",
+            "| {} | {} | {} | {}/{} | {} | {} | {} |",
             sample.arm,
             sample.sample,
             match sample.status {
@@ -1119,6 +1522,7 @@ pub(crate) fn report(summary: &RunSummary) -> String {
             sample.verdicts.len(),
             decimal(sample.score),
             seconds(sample.duration_ms.map(|milliseconds| milliseconds as f64)),
+            usd(sample.cost_usd),
         );
     }
     report.push('\n');
@@ -1192,6 +1596,65 @@ fn scored_samples(summary: &RunSummary, arm: &str) -> usize {
         .count()
 }
 
+/// The eval's model-to-catalog mapping, rendered as `identifier` → `reference` pairs.
+fn mapped_models(summary: &RunSummary) -> String {
+    summary
+        .models
+        .iter()
+        .map(|(model, reference)| format!("`{model}` → `{reference}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// How many of one arm's samples recorded complete run-wide usage.
+fn complete_usage(summary: &RunSummary, arm: &str) -> usize {
+    summary
+        .samples
+        .iter()
+        .filter(|sample| {
+            sample.arm == arm && sample.usage.as_ref().is_some_and(|usage| usage.complete)
+        })
+        .count()
+}
+
+/// Why one arm's samples have no cost, named as precisely as the recorded evidence allows.
+///
+/// Usage the run never reported completely cannot be priced whatever the catalog says, so that
+/// reason comes first. What remains is a missing model, several models whose rates would be mixed,
+/// or one model the recorded prices do not cover.
+fn unpriced_note(summary: &RunSummary, arm: &ArmSummary) -> String {
+    if complete_usage(summary, &arm.id) == 0 {
+        return format!(
+            "arm `{}` recorded no complete run-wide usage, so its cost is unmeasured",
+            arm.id
+        );
+    }
+    if arm.models == 0 {
+        return format!(
+            "arm `{}` names no model, so its run-wide usage cannot be priced",
+            arm.id
+        );
+    }
+    if arm.models > 1 {
+        return format!(
+            "arm `{}` runs {} models, so no single price describes its run-wide usage and its cost \
+             is unmeasured",
+            arm.id, arm.models
+        );
+    }
+    match arm.model.as_deref() {
+        Some(model) => format!(
+            "arm `{}` uses model `{model}`, which the recorded prices do not cover, so its cost is \
+             unmeasured",
+            arm.id
+        ),
+        None => format!(
+            "arm `{}` names no single model, so no single price describes its run-wide usage",
+            arm.id
+        ),
+    }
+}
+
 /// Explain every figure the recorded evidence cannot support, so `n/a` never stands unexplained.
 fn notes(summary: &RunSummary) -> Vec<String> {
     let mut notes = Vec::new();
@@ -1228,6 +1691,83 @@ fn notes(summary: &RunSummary) -> Vec<String> {
                 if arm.measured == 1 { "" } else { "s" }
             ));
         }
+        if arm.tokens == 0 {
+            notes.push(format!(
+                "arm `{}` recorded no complete run-wide usage, so its tokens are unmeasured",
+                arm.id
+            ));
+        } else if (arm.tokens as usize) < arm.measured as usize {
+            notes.push(format!(
+                "arm `{}` sums tokens over {} of its {} measured samples because the rest recorded \
+                 no complete usage",
+                arm.id, arm.tokens, arm.measured
+            ));
+        }
+        if arm.tokens > 0 && arm.tokens < 3 && arm.measured >= 3 {
+            notes.push(format!(
+                "arm `{}` has {} token samples, so its token median equals its mean",
+                arm.id, arm.tokens
+            ));
+        }
+    }
+    if summary.pricing.is_none() {
+        if summary.arms.iter().any(|arm| arm.samples > 0) {
+            notes.push(
+                "this stamp recorded no prices, so cost and efficiency are unmeasured".to_owned(),
+            );
+        }
+        return notes;
+    }
+    for arm in &summary.arms {
+        if arm.samples == 0 {
+            continue;
+        }
+        if arm.priced == 0 {
+            notes.push(unpriced_note(summary, arm));
+            continue;
+        }
+        if (arm.priced as usize) < arm.measured as usize {
+            notes.push(format!(
+                "arm `{}` averages cost over {} of its {} measured samples",
+                arm.id, arm.priced, arm.measured
+            ));
+        }
+        if arm.priced < 3 {
+            notes.push(format!(
+                "arm `{}` has {} priced sample{}, so its cost median equals its mean",
+                arm.id,
+                arm.priced,
+                if arm.priced == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    match &summary.baseline {
+        None => {
+            notes.push("this eval declares no baseline arm, so efficiency is unmeasured".to_owned())
+        }
+        Some(baseline) => {
+            let reference = summary
+                .arms
+                .iter()
+                .find(|arm| &arm.id == baseline)
+                .is_some_and(|arm| arm.efficiency_mean.is_some());
+            if !reference {
+                notes.push(format!(
+                    "arm `{baseline}` is the baseline, but it recorded no quality, time and cost to \
+                     normalize against, so efficiency is unmeasured"
+                ));
+                return notes;
+            }
+            for arm in &summary.arms {
+                if arm.priced > 0 && arm.efficiency_mean.is_none() && &arm.id != baseline {
+                    notes.push(format!(
+                        "arm `{}` recorded no quality, time and cost together, so its efficiency is \
+                         unmeasured",
+                        arm.id
+                    ));
+                }
+            }
+        }
     }
     notes
 }
@@ -1239,9 +1779,28 @@ fn decimal(value: Option<f64>) -> String {
 
 /// A reported duration in seconds, or `n/a` when the sample recorded none.
 fn seconds(milliseconds: Option<f64>) -> String {
-    milliseconds.map_or_else(|| "n/a".to_owned(), |milliseconds| {
-        format!("{:.1}", milliseconds / 1000.0)
-    })
+    milliseconds.map_or_else(
+        || "n/a".to_owned(),
+        |milliseconds| format!("{:.1}", milliseconds / 1000.0),
+    )
+}
+
+/// A reported cost in US dollars, or `n/a` when the sample could not be priced.
+///
+/// One sample can cost a fraction of a cent, so the figure keeps four decimals instead of rounding
+/// a real cost down to zero.
+fn usd(value: Option<f64>) -> String {
+    value.map_or_else(|| "n/a".to_owned(), |value| format!("{value:.4}"))
+}
+
+/// A reported token total, or `n/a` when the priced population recorded none.
+fn token_count(value: Option<f64>) -> String {
+    value.map_or_else(|| "n/a".to_owned(), |value| format!("{value:.0}"))
+}
+
+/// A reported efficiency, or `n/a` when the recorded evidence could not normalize it.
+fn ratio(value: Option<f64>) -> String {
+    value.map_or_else(|| "n/a".to_owned(), |value| format!("{value:.2}"))
 }
 
 /// Keep one table cell on one line.

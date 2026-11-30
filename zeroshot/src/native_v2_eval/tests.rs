@@ -735,14 +735,22 @@ fn judged_document(slug: &str, runs_per_arm: u32, criteria: Value) -> EvalDocume
     .expect("judged fixture document")
 }
 
-/// One sample's recorded evidence, published exactly as a pass leaves it on disk.
-fn record_sample(
-    stamp: &std::path::Path,
-    arm: &str,
+/// One sample a fixture records: which arm and sample, and what it settled with.
+struct RecordedSample<'a> {
+    arm: &'a str,
     sample: u32,
-    result: &super::run::SampleResult,
-    verdicts: &[(&str, bool)],
-) {
+    result: super::run::SampleResult,
+    verdicts: &'a [(&'a str, bool)],
+}
+
+/// One sample's recorded evidence, published exactly as a pass leaves it on disk.
+fn record_sample(stamp: &std::path::Path, recorded: RecordedSample<'_>) {
+    let RecordedSample {
+        arm,
+        sample,
+        result,
+        verdicts,
+    } = recorded;
     use super::config::ArmSource;
     use super::run::{
         JUDGE_DIRECTORY, JUDGE_RESULT_ARTIFACT, JudgeResult, RESULT_ARTIFACT, SOURCE_ARTIFACT,
@@ -759,7 +767,7 @@ fn record_sample(
         },
     )
     .unwrap();
-    write_json(&directory.join(RESULT_ARTIFACT), result).unwrap();
+    write_json(&directory.join(RESULT_ARTIFACT), &result).unwrap();
     let judge = JudgeResult {
         run_id: format!("judge-{arm}-{sample}"),
         status: SampleStatus::Succeeded,
@@ -811,9 +819,26 @@ fn usage(input_tokens: u64, output_tokens: u64) -> openengine_cluster_protocol::
 
 /// Reduce a stamp's recorded evidence the way both a live and a resumed pass do.
 fn reduce(document: &EvalDocument, stamp: &std::path::Path) -> super::run::RunSummary {
+    reduce_priced(document, stamp, None)
+}
+
+/// Reduce a stamp's recorded evidence at the prices the stamp recorded.
+fn reduce_priced(
+    document: &EvalDocument,
+    stamp: &std::path::Path,
+    pricing: Option<&super::pricing::PricingSnapshot>,
+) -> super::run::RunSummary {
     let (samples, complete) = super::run::summary_from_evidence(document, stamp).unwrap();
     assert!(complete, "every declared sample recorded terminal evidence");
-    super::run::summarize(document, "stamp", "prod", samples)
+    super::run::summarize(
+        super::run::SummaryRequest {
+            document,
+            stamp: "stamp",
+            target: "prod",
+            pricing,
+        },
+        samples,
+    )
 }
 
 fn close(actual: Option<f64>, expected: f64) {
@@ -835,31 +860,39 @@ fn quality_is_the_mean_of_each_sample_pass_rate() {
     let recorded_usage = usage(100, 20);
     record_sample(
         stamp.path(),
-        "baseline",
-        0,
-        &succeeded("run-b0", Some(10_000), Some(recorded_usage.clone())),
-        &[("quality", true), ("tests", true)],
+        RecordedSample {
+            arm: "baseline",
+            sample: 0,
+            result: succeeded("run-b0", Some(10_000), Some(recorded_usage.clone())),
+            verdicts: &[("quality", true), ("tests", true)],
+        },
     );
     record_sample(
         stamp.path(),
-        "baseline",
-        1,
-        &succeeded("run-b1", Some(20_000), Some(recorded_usage.clone())),
-        &[("tests", true)],
+        RecordedSample {
+            arm: "baseline",
+            sample: 1,
+            result: succeeded("run-b1", Some(20_000), Some(recorded_usage.clone())),
+            verdicts: &[("tests", true)],
+        },
     );
     record_sample(
         stamp.path(),
-        "candidate",
-        0,
-        &succeeded("run-c0", Some(10_000), Some(recorded_usage.clone())),
-        &[("quality", true), ("tests", true)],
+        RecordedSample {
+            arm: "candidate",
+            sample: 0,
+            result: succeeded("run-c0", Some(10_000), Some(recorded_usage.clone())),
+            verdicts: &[("quality", true), ("tests", true)],
+        },
     );
     record_sample(
         stamp.path(),
-        "candidate",
-        1,
-        &succeeded("run-c1", Some(20_000), Some(recorded_usage)),
-        &[("quality", true), ("tests", true)],
+        RecordedSample {
+            arm: "candidate",
+            sample: 1,
+            result: succeeded("run-c1", Some(20_000), Some(recorded_usage)),
+            verdicts: &[("quality", true), ("tests", true)],
+        },
     );
 
     let summary = reduce(&evaluation, stamp.path());
@@ -878,7 +911,10 @@ fn quality_is_the_mean_of_each_sample_pass_rate() {
     assert_eq!(baseline.duration_ms_median, Some(15_000.0));
     assert_eq!(baseline.samples, 2);
     assert_eq!(baseline.succeeded, 2);
-    assert_eq!(baseline.verdicts, 3, "raw counts still describe every verdict");
+    assert_eq!(
+        baseline.verdicts, 3,
+        "raw counts still describe every verdict"
+    );
     assert_eq!(summary.arms[1].score, Some(1.0));
     assert_eq!(summary.samples[0].usage, Some(usage(100, 20)));
     assert_eq!(summary.baseline.as_deref(), Some("baseline"));
@@ -897,31 +933,39 @@ fn a_missing_criterion_scores_as_not_passed() {
     let stamp = TempDir::new().unwrap();
     record_sample(
         stamp.path(),
-        "baseline",
-        0,
-        &succeeded("run-b0", None, None),
-        &[("quality", true)],
+        RecordedSample {
+            arm: "baseline",
+            sample: 0,
+            result: succeeded("run-b0", None, None),
+            verdicts: &[("quality", true)],
+        },
     );
     record_sample(
         stamp.path(),
-        "baseline",
-        1,
-        &succeeded("run-b1", None, None),
-        &[("quality", true), ("tests", true)],
+        RecordedSample {
+            arm: "baseline",
+            sample: 1,
+            result: succeeded("run-b1", None, None),
+            verdicts: &[("quality", true), ("tests", true)],
+        },
     );
     record_sample(
         stamp.path(),
-        "candidate",
-        0,
-        &succeeded("run-c0", None, None),
-        &[("quality", true), ("tests", true)],
+        RecordedSample {
+            arm: "candidate",
+            sample: 0,
+            result: succeeded("run-c0", None, None),
+            verdicts: &[("quality", true), ("tests", true)],
+        },
     );
     record_sample(
         stamp.path(),
-        "candidate",
-        1,
-        &succeeded("run-c1", None, None),
-        &[("quality", true), ("tests", true)],
+        RecordedSample {
+            arm: "candidate",
+            sample: 1,
+            result: succeeded("run-c1", None, None),
+            verdicts: &[("quality", true), ("tests", true)],
+        },
     );
 
     let summary = reduce(&evaluation, stamp.path());
@@ -952,53 +996,61 @@ fn the_report_shows_each_sample_and_explains_every_missing_measurement() {
     let stamp = TempDir::new().unwrap();
     record_sample(
         stamp.path(),
-        "baseline",
-        0,
-        &succeeded("run-b0", None, None),
-        &[("quality", true), ("tests", true)],
+        RecordedSample {
+            arm: "baseline",
+            sample: 0,
+            result: succeeded("run-b0", None, None),
+            verdicts: &[("quality", true), ("tests", true)],
+        },
     );
     record_sample(
         stamp.path(),
-        "baseline",
-        1,
-        &succeeded("run-b1", None, None),
-        &[("quality", true), ("tests", false)],
+        RecordedSample {
+            arm: "baseline",
+            sample: 1,
+            result: succeeded("run-b1", None, None),
+            verdicts: &[("quality", true), ("tests", false)],
+        },
     );
     record_sample(
         stamp.path(),
-        "candidate",
-        0,
-        &succeeded("run-c0", Some(10_000), Some(usage(10, 1))),
-        &[("quality", true), ("tests", true)],
+        RecordedSample {
+            arm: "candidate",
+            sample: 0,
+            result: succeeded("run-c0", Some(10_000), Some(usage(10, 1))),
+            verdicts: &[("quality", true), ("tests", true)],
+        },
     );
     record_sample(
         stamp.path(),
-        "candidate",
-        1,
-        &succeeded("run-c1", Some(20_000), Some(usage(10, 1))),
-        &[("quality", true), ("tests", true)],
+        RecordedSample {
+            arm: "candidate",
+            sample: 1,
+            result: succeeded("run-c1", Some(20_000), Some(usage(10, 1))),
+            verdicts: &[("quality", true), ("tests", true)],
+        },
     );
 
     let summary = reduce(&evaluation, stamp.path());
     let report = super::run::report(&summary);
     assert!(report.contains("## Samples"), "{report}");
     assert!(
-        report.contains("| baseline | 0 | succeeded | 2/2 | 1.00 | n/a |"),
+        report.contains("| baseline | 0 | succeeded | 2/2 | 1.00 | n/a | n/a |"),
         "{report}"
     );
     assert!(
-        report.contains("| baseline | 1 | succeeded | 1/2 | 0.50 | n/a |"),
+        report.contains("| baseline | 1 | succeeded | 1/2 | 0.50 | n/a | n/a |"),
         "{report}"
     );
     assert!(
         report.contains("has no sample with both quality and time, so its time is unmeasured"),
         "{report}"
     );
+    assert!(report.contains("so its median equals its mean"), "{report}");
     assert!(
-        report.contains("so its median equals its mean"),
+        !report.contains("Quality | Quality (median) | Score"),
         "{report}"
     );
-    assert!(!report.contains("Quality | Quality (median) | Score"), "{report}");
 }
 
 #[test]
@@ -1021,11 +1073,20 @@ fn the_median_of_an_even_measured_population_averages_the_two_middle_values() {
             verdicts: Vec::new(),
             score: Some(1.0),
             duration_ms: Some(*duration),
+            cost_usd: None,
             usage: None,
         })
         .collect::<Vec<_>>();
 
-    let summary = super::run::summarize(&evaluation, "stamp", "prod", samples);
+    let summary = super::run::summarize(
+        super::run::SummaryRequest {
+            document: &evaluation,
+            stamp: "stamp",
+            target: "prod",
+            pricing: None,
+        },
+        samples,
+    );
     let baseline = &summary.arms[0];
     assert_eq!(baseline.measured, 4);
     assert_eq!(baseline.duration_ms_mean, Some(47_500.0));
@@ -1081,4 +1142,480 @@ fn the_journal_records_the_time_a_stage_took_and_keeps_the_first_settlement() {
     );
     journal.settle("arm-0", 0, claimed + Duration::from_secs(12));
     assert_eq!(journal.elapsed_ms("arm-0", 0), Some(2_000));
+}
+
+/// A judged eval whose arms run one agent, so each arm names the model its samples ran.
+fn priced_document(slug: &str, runs_per_arm: u32, pricing: Option<Value>) -> EvalDocument {
+    let mut evaluation = agent_document(slug);
+    evaluation.runs_per_arm = runs_per_arm;
+    evaluation.judge = Some(serde_json::from_value(json!({"template": "eval-judge"})).unwrap());
+    evaluation.scoring.criteria = serde_json::from_value(json!([{
+        "id": "quality",
+        "description": "Review quality",
+        "weight": 1.0
+    }]))
+    .unwrap();
+    evaluation.scoring.pricing =
+        pricing.map(|models| serde_json::from_value(json!({ "models": models })).unwrap());
+    evaluation
+}
+
+/// The prices one stamp recorded for the fixture model.
+fn fixture_prices(input: f64, output: f64) -> super::pricing::PricingSnapshot {
+    serde_json::from_value(json!({
+        "fetchedAt": 1_700_000_000_000_u64,
+        "models": {"acme/one": {"input": input, "output": output}}
+    }))
+    .expect("fixture prices")
+}
+
+/// Record one passing sample of every arm at the given durations.
+fn record_samples(
+    stamp: &std::path::Path,
+    arms: &[(&str, &[u64])],
+    usage: impl Fn() -> Option<openengine_cluster_protocol::TokenUsage>,
+) {
+    for (arm, durations) in arms {
+        for (index, duration) in durations.iter().enumerate() {
+            record_sample(
+                stamp,
+                RecordedSample {
+                    arm,
+                    sample: index as u32,
+                    result: succeeded(&format!("run-{arm}-{index}"), Some(*duration), usage()),
+                    verdicts: &[("quality", true)],
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn cost_and_efficiency_normalize_against_the_baseline() {
+    let evaluation = priced_document("alpha", 3, Some(json!({"gpt-6.1-sol": "acme/one"})));
+    let stamp = TempDir::new().unwrap();
+    // 10_000 input tokens cost $0.10 at $10 per million, so both arms spend the same money and the
+    // candidate's gain comes from finishing sooner.
+    record_samples(
+        stamp.path(),
+        &[
+            ("baseline", &[10_000, 20_000, 60_000]),
+            ("candidate", &[10_000, 20_000, 20_000]),
+        ],
+        || Some(usage(10_000, 0)),
+    );
+
+    let prices = fixture_prices(10.0, 20.0);
+    let summary = reduce_priced(&evaluation, stamp.path(), Some(&prices));
+    let baseline = &summary.arms[0];
+    let candidate = &summary.arms[1];
+
+    assert_eq!(baseline.priced, 3);
+    assert_eq!(baseline.model.as_deref(), Some("gpt-6.1-sol"));
+    close(baseline.cost_usd_mean, 0.1);
+    close(baseline.cost_usd_median, 0.1);
+    close(baseline.efficiency_mean, 1.0);
+    close(baseline.efficiency_median, 1.0);
+
+    close(candidate.cost_usd_mean, 0.1);
+    // Mean time falls from 30 s to 50/3 s, so quality per unit of time rises by the square root of
+    // that ratio while quality and cost stay level.
+    close(candidate.efficiency_mean, (30.0_f64 / (50.0 / 3.0)).sqrt());
+    close(candidate.efficiency_median, 1.0);
+
+    let report = super::run::report(&summary);
+    assert!(
+        report.contains(
+            "| baseline | 3 | 3 | 3 | 3 | 30.0 | 20.0 | 0.1000 | 0.1000 | 10000 | 10000 |"
+        ),
+        "{report}"
+    );
+    assert!(report.contains("| candidate | 1.34 | 1.00 |"), "{report}");
+    assert!(report.contains("| baseline | 1.00 | 1.00 |"), "{report}");
+}
+
+#[test]
+fn an_unpriced_model_leaves_cost_and_efficiency_unmeasured() {
+    let evaluation = priced_document("alpha", 3, Some(json!({"gpt-6.1-sol": "acme/one"})));
+    let stamp = TempDir::new().unwrap();
+    record_samples(
+        stamp.path(),
+        &[
+            ("baseline", &[10_000, 20_000, 30_000]),
+            ("candidate", &[10_000, 20_000, 30_000]),
+        ],
+        || Some(usage(10_000, 0)),
+    );
+
+    // The catalog priced a reference this eval never names, so nothing it measured has a price.
+    let prices: super::pricing::PricingSnapshot = serde_json::from_value(json!({
+        "fetchedAt": 1,
+        "models": {"acme/other": {"input": 1.0, "output": 1.0}}
+    }))
+    .unwrap();
+    let summary = reduce_priced(&evaluation, stamp.path(), Some(&prices));
+    let baseline = &summary.arms[0];
+
+    assert_eq!(baseline.priced, 0);
+    assert_eq!(baseline.cost_usd_mean, None);
+    assert_eq!(baseline.efficiency_mean, None);
+    // Usage is measured, not priced: the model has no price, but its tokens were still reported.
+    assert_eq!(baseline.tokens, 3);
+    close(baseline.tokens_mean, 10_000.0);
+    close(baseline.duration_ms_mean, 20_000.0);
+    let report = super::run::report(&summary);
+    assert!(
+        report.contains("uses model `gpt-6.1-sol`, which the recorded prices do not cover"),
+        "{report}"
+    );
+    assert!(
+        report.contains("| baseline | 3 | 3 | 0 | 3 | 20.0 | 20.0 | n/a | n/a | 10000 | 10000 |"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_sample_whose_usage_is_incomplete_is_not_priced() {
+    let evaluation = priced_document("alpha", 2, Some(json!({"gpt-6.1-sol": "acme/one"})));
+    let stamp = TempDir::new().unwrap();
+    record_samples(
+        stamp.path(),
+        &[("baseline", &[10_000, 20_000]), ("candidate", &[10_000])],
+        || Some(usage(10_000, 0)),
+    );
+    // A partial total would understate the sample, so it is reported as unknown instead.
+    let mut partial = usage(10_000, 0);
+    partial.complete = false;
+    record_sample(
+        stamp.path(),
+        RecordedSample {
+            arm: "candidate",
+            sample: 1,
+            result: succeeded("run-candidate-1", Some(20_000), Some(partial)),
+            verdicts: &[("quality", true)],
+        },
+    );
+
+    let prices = fixture_prices(10.0, 20.0);
+    let summary = reduce_priced(&evaluation, stamp.path(), Some(&prices));
+    let candidate = &summary.arms[1];
+    assert_eq!(candidate.priced, 1);
+    assert_eq!(candidate.measured, 2);
+    close(candidate.cost_usd_mean, 0.1);
+    // One of the two measured samples reported complete usage, so tokens describe only that one.
+    assert_eq!(candidate.tokens, 1);
+    close(candidate.tokens_mean, 10_000.0);
+    let report = super::run::report(&summary);
+    assert!(
+        report.contains("averages cost over 1 of its 2 measured samples"),
+        "{report}"
+    );
+    assert!(
+        report.contains("sums tokens over 1 of its 2 measured samples because the rest recorded"),
+        "{report}"
+    );
+}
+
+#[test]
+fn cost_prices_every_counter_the_catalog_states() {
+    let mut prices = fixture_prices(10.0, 20.0);
+    prices.models.get_mut("acme/one").unwrap().cache_read = Some(2.0);
+
+    close(prices.cost("acme/one", &usage(1_000_000, 0)), 10.0);
+    close(prices.cost("acme/one", &usage(0, 1_000_000)), 20.0);
+
+    let mut cached = usage(0, 0);
+    cached.cache_read_input_tokens =
+        Some(openengine_cluster_protocol::TokenCount::new(1_000_000).unwrap());
+    close(prices.cost("acme/one", &cached), 2.0);
+    // A cache counter the catalog does not price is unknown, not free, unless the provider
+    // reported zero of those tokens.
+    cached.cache_read_input_tokens = Some(openengine_cluster_protocol::TokenCount::new(0).unwrap());
+    close(prices.cost("acme/one", &cached), 0.0);
+    prices.models.get_mut("acme/one").unwrap().cache_read = None;
+    cached.cache_read_input_tokens =
+        Some(openengine_cluster_protocol::TokenCount::new(1_000_000).unwrap());
+    assert_eq!(prices.cost("acme/one", &cached), None);
+
+    let mut partial = usage(1_000_000, 0);
+    partial.complete = false;
+    assert_eq!(prices.cost("acme/one", &partial), None);
+    assert_eq!(prices.cost("acme/unpriced", &usage(1_000_000, 0)), None);
+}
+
+#[test]
+fn a_catalog_entry_that_cannot_be_priced_is_left_out() {
+    use std::collections::BTreeMap;
+
+    let models = BTreeMap::from([
+        ("one".to_owned(), "acme/one".to_owned()),
+        ("two".to_owned(), "acme/two".to_owned()),
+        ("three".to_owned(), "acme/three".to_owned()),
+        ("absent".to_owned(), "acme/absent".to_owned()),
+    ]);
+    // models.dev groups its entries by provider and then by model identifier.
+    let body = json!({
+        "acme": {
+            "name": "Acme",
+            "models": {
+                "one": {"cost": {"input": 1.0, "output": 2.0, "cache_read": 0.5, "cache_write": 0.25}},
+                "two": {"name": "Two", "cost": {"output": 2.0}},
+                "three": "not an entry"
+            }
+        },
+        "elsewhere": {"models": {"one": {"cost": {"input": 9.0, "output": 9.0}}}}
+    })
+    .to_string();
+
+    let priced = super::pricing::parse_catalog(body.as_bytes(), &models).unwrap();
+    assert_eq!(
+        priced.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["acme/one"],
+        "one unreadable entry cannot spoil the entry beside it"
+    );
+    assert_eq!(priced["acme/one"].cache_write, Some(0.25));
+}
+
+#[test]
+fn pricing_references_and_efficiency_weights_are_validated() {
+    use std::collections::BTreeMap;
+
+    let mut evaluation = document("alpha");
+    evaluation.scoring.pricing = Some(super::EvalPricing {
+        source: None,
+        models: BTreeMap::from([("gpt-6.1-sol".to_owned(), "not-a-reference".to_owned())]),
+    });
+    let error = evaluation.validate().unwrap_err();
+    assert!(
+        matches!(&error, EvalError::Invalid(message)
+            if message.contains("must be a \"<provider>/<model>\" catalog reference")),
+        "{error:?}"
+    );
+
+    // An override replaces the catalog this crate knows, so it must be a URL that can be fetched.
+    assert_eq!(
+        super::EvalPricing::default().source(),
+        super::pricing::PRICING_SOURCE
+    );
+    let mut evaluation = document("alpha");
+    evaluation.scoring.pricing = Some(super::EvalPricing {
+        source: Some("https://mirror.example/api.json".to_owned()),
+        models: BTreeMap::from([("gpt-6.1-sol".to_owned(), "acme/one".to_owned())]),
+    });
+    evaluation.validate().unwrap();
+    assert_eq!(
+        evaluation
+            .scoring
+            .pricing
+            .as_ref()
+            .map(super::EvalPricing::source),
+        Some("https://mirror.example/api.json")
+    );
+
+    let mut evaluation = document("alpha");
+    evaluation.scoring.pricing = Some(super::EvalPricing {
+        source: Some("http://mirror.example/api.json".to_owned()),
+        models: BTreeMap::new(),
+    });
+    let error = evaluation.validate().unwrap_err();
+    assert!(
+        matches!(&error, EvalError::Invalid(message)
+            if message.contains("must be an https URL")),
+        "{error:?}"
+    );
+
+    let mut evaluation = document("alpha");
+    evaluation.scoring.pricing = Some(super::EvalPricing {
+        source: Some("  ".to_owned()),
+        models: BTreeMap::new(),
+    });
+    let error = evaluation.validate().unwrap_err();
+    assert!(
+        matches!(&error, EvalError::Invalid(message)
+            if message.contains("pricing source must not be empty")),
+        "{error:?}"
+    );
+
+    let mut evaluation = document("alpha");
+    evaluation.scoring.pricing = Some(super::EvalPricing {
+        source: Some(" https://mirror.example/api.json".to_owned()),
+        models: BTreeMap::new(),
+    });
+    let error = evaluation.validate().unwrap_err();
+    assert!(
+        matches!(&error, EvalError::Invalid(message)
+            if message.contains("must not have surrounding whitespace")),
+        "{error:?}"
+    );
+
+    let mut evaluation = document("alpha");
+    evaluation.scoring.efficiency = Some(super::EvalEfficiency {
+        time: 0.0,
+        cost: 0.0,
+    });
+    let error = evaluation.validate().unwrap_err();
+    assert!(
+        matches!(&error, EvalError::Invalid(message)
+            if message.contains("must weight time or cost")),
+        "{error:?}"
+    );
+
+    let mut evaluation = document("alpha");
+    evaluation.scoring.efficiency = Some(super::EvalEfficiency {
+        time: -1.0,
+        cost: 0.5,
+    });
+    let error = evaluation.validate().unwrap_err();
+    assert!(
+        matches!(&error, EvalError::Invalid(message)
+            if message.contains("must be finite and not negative")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn the_report_names_the_prices_mapping_and_definitions_it_used() {
+    let evaluation = priced_document("alpha", 1, Some(json!({"gpt-6.1-sol": "acme/one"})));
+    let stamp = TempDir::new().unwrap();
+    record_samples(
+        stamp.path(),
+        &[("baseline", &[10_000]), ("candidate", &[10_000])],
+        || Some(usage(10_000, 0)),
+    );
+
+    let summary = reduce_priced(&evaluation, stamp.path(), Some(&fixture_prices(10.0, 20.0)));
+    let report = super::run::report(&summary);
+    for expected in [
+        "- Prices: `https://models.dev/api.json` fetched at 1700000000000 (Unix epoch milliseconds)",
+        "- Mapped models: `gpt-6.1-sol` → `acme/one`",
+        "- Efficiency: quality / (time^0.5 * cost^0.5) against the baseline",
+        "## Definitions",
+        "- Quality (Q): a sample's weighted pass rate",
+        "- Time (T): seconds from claiming a sample's run",
+        "- Cost (C): US dollars for a sample's run-wide provider usage",
+        "- Efficiency (Eff): an arm's quality divided by its time and cost ratios",
+        "- Tokens: the input, output, cache-read and cache-write tokens a sample's run reported",
+        "## Counts",
+        "| baseline | 1 | 1 | 1 | 1 | 10.0 | 10.0 | 0.1000 | 0.1000 | 10000 | 10000 |",
+    ] {
+        assert!(
+            report.contains(expected),
+            "missing {expected:?} in {report}"
+        );
+    }
+}
+
+#[test]
+fn a_catalog_grouped_by_provider_prices_the_model_the_eval_maps() {
+    use std::collections::BTreeMap;
+
+    let models = BTreeMap::from([("gpt-6.1-sol".to_owned(), "acme/one".to_owned())]);
+    let body = json!({
+        "acme": {"models": {"one": {"cost": {"input": 10.0, "output": 20.0}}}}
+    })
+    .to_string();
+    let priced = super::pricing::parse_catalog(body.as_bytes(), &models).unwrap();
+    assert_eq!(
+        priced.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["acme/one"]
+    );
+
+    let prices = super::pricing::PricingSnapshot {
+        source: "https://mirror.example/api.json".to_owned(),
+        fetched_at: 1,
+        models: priced,
+    };
+    let evaluation = priced_document("alpha", 1, Some(json!({"gpt-6.1-sol": "acme/one"})));
+    let stamp = TempDir::new().unwrap();
+    record_samples(
+        stamp.path(),
+        &[("baseline", &[10_000]), ("candidate", &[10_000])],
+        || Some(usage(10_000, 0)),
+    );
+
+    let summary = reduce_priced(&evaluation, stamp.path(), Some(&prices));
+    close(summary.arms[0].cost_usd_mean, 0.1);
+    let report = super::run::report(&summary);
+    assert!(
+        report.contains("- Prices: `https://mirror.example/api.json` fetched at 1 "),
+        "{report}"
+    );
+}
+
+#[test]
+fn an_arm_that_cannot_be_priced_names_the_reason_it_cannot() {
+    let prices = fixture_prices(10.0, 20.0);
+
+    // No model-bearing node: there is no rate to apply to the arm's run-wide usage.
+    let mut evaluation = priced_document("alpha", 1, Some(json!({"gpt-6.1-sol": "acme/one"})));
+    evaluation.arms[0].runtime.nodes.clear();
+    let stamp = TempDir::new().unwrap();
+    record_samples(
+        stamp.path(),
+        &[("baseline", &[10_000]), ("candidate", &[10_000])],
+        || Some(usage(10_000, 0)),
+    );
+    let summary = reduce_priced(&evaluation, stamp.path(), Some(&prices));
+    assert_eq!(summary.arms[0].models, 0);
+    assert_eq!(summary.arms[0].model, None);
+    let report = super::run::report(&summary);
+    assert!(
+        report.contains("names no model, so its run-wide usage cannot be priced"),
+        "{report}"
+    );
+
+    // The same identifier under two providers is two rates, so neither one describes the arm.
+    let mut evaluation = priced_document("alpha", 1, Some(json!({"gpt-6.1-sol": "acme/one"})));
+    evaluation.arms[0].runtime.nodes.insert(
+        openengine_cluster_protocol::NodeName::new("reviewer").unwrap(),
+        serde_json::from_value(json!({
+            "kind": "agent",
+            "lane": {"harness": "claude", "provider": "anthropic"},
+            "model": "gpt-6.1-sol"
+        }))
+        .unwrap(),
+    );
+    let stamp = TempDir::new().unwrap();
+    record_samples(
+        stamp.path(),
+        &[("baseline", &[10_000]), ("candidate", &[10_000])],
+        || Some(usage(10_000, 0)),
+    );
+    let summary = reduce_priced(&evaluation, stamp.path(), Some(&prices));
+    assert_eq!(summary.arms[0].models, 2);
+    assert_eq!(summary.arms[0].model, None);
+    let report = super::run::report(&summary);
+    assert!(
+        report.contains("runs 2 models, so no single price describes its run-wide usage"),
+        "{report}"
+    );
+}
+
+#[test]
+fn an_arm_whose_usage_is_never_complete_names_that_reason() {
+    let evaluation = priced_document("alpha", 1, Some(json!({"gpt-6.1-sol": "acme/one"})));
+    let stamp = TempDir::new().unwrap();
+    record_samples(
+        stamp.path(),
+        &[("baseline", &[10_000]), ("candidate", &[10_000])],
+        || {
+            let mut partial = usage(10_000, 0);
+            partial.complete = false;
+            Some(partial)
+        },
+    );
+
+    let summary = reduce_priced(&evaluation, stamp.path(), Some(&fixture_prices(10.0, 20.0)));
+    assert_eq!(summary.arms[0].priced, 0);
+    assert_eq!(summary.arms[0].tokens, 0);
+    assert_eq!(summary.arms[0].models, 1, "the arm still names its model");
+    let report = super::run::report(&summary);
+    assert!(
+        report.contains("recorded no complete run-wide usage, so its cost is unmeasured"),
+        "{report}"
+    );
+    assert!(
+        report.contains("recorded no complete run-wide usage, so its tokens are unmeasured"),
+        "{report}"
+    );
 }

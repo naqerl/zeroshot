@@ -274,7 +274,20 @@ where
     // submit, so a resumed pass reports every sample an earlier pass already settled.
     let (samples, complete) =
         artifacts::summary_from_evidence(&document, &stamp).map_err(cli_error)?;
-    let mut summary = artifacts::summarize(&document, &stamp_name, &target, samples);
+    // Prices are fetched once per stamp and recorded with the evidence they price, so a resumed
+    // pass reports the cost the pass that measured the samples reported.
+    let pricing = artifacts::prices(&document, &stamp)
+        .await
+        .map_err(cli_error)?;
+    let mut summary = artifacts::summarize(
+        artifacts::SummaryRequest {
+            document: &document,
+            stamp: &stamp_name,
+            target: &target,
+            pricing: pricing.as_ref(),
+        },
+        samples,
+    );
     summary.interrupted = !complete;
     artifacts::replace_text(
         &stamp.join(artifacts::REPORT_ARTIFACT),
@@ -817,7 +830,9 @@ where
         let context = self.context;
         let target = self.target;
         let deadline = Instant::now() + SETTLEMENT_TIMEOUT;
-        let params = RunStatusParams { run_id: RunId::new(run_id) };
+        let params = RunStatusParams {
+            run_id: RunId::new(run_id),
+        };
         loop {
             // The detach request bounds the status read itself, so Ctrl-C ends the command instead
             // of waiting on a target that never answers.
