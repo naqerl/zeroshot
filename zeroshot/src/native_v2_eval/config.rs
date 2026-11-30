@@ -23,6 +23,13 @@ use super::{EvalArm, EvalDocument, EvalError, EvalStore};
 
 const PIN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_GIT_OUTPUT: usize = 64 * 1024;
+
+/// The largest diff one sample's change may print before its judge is told it is unavailable.
+///
+/// Pinning only ever reads a revision or a branch name, so [`MAX_GIT_OUTPUT`] is far too small for
+/// a patch. This bound is the whole change of one sample, which is read once and then truncated to
+/// the judge's own patch budget.
+const MAX_DIFF_OUTPUT: usize = 8 * 1024 * 1024;
 /// How much of a failed command's stderr an eval's own error message repeats.
 const MAX_GIT_DIAGNOSTIC: usize = 512;
 
@@ -362,7 +369,7 @@ pub(crate) async fn ensure_sample_branch(
     Ok(())
 }
 
-fn is_object_id(head: &str) -> bool {
+pub(crate) fn is_object_id(head: &str) -> bool {
     matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -389,7 +396,46 @@ async fn resolve_branch(workspace: &Path, branch: &str) -> Option<SourceRevision
 /// [`git`] only answers what a successful command printed, which is all pinning needs. A command
 /// whose failure becomes a named eval error has to say why it failed, so the same launch runs here
 /// and its stderr is bounded into a diagnostic instead of being dropped.
-async fn git_command(workspace: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) async fn git_command(workspace: &Path, args: &[&str]) -> Result<String, String> {
+    let bytes = git_bounded(workspace, args, MAX_GIT_OUTPUT).await?;
+    String::from_utf8(bytes).map_err(|_| format!("git {args:?} printed non-UTF-8 output"))
+}
+
+/// Read one sample's complete diff, bounded by the patch budget rather than the pin budget.
+///
+/// A patch is content, not a revision name: a file may hold bytes that are not UTF-8, and losing
+/// those bytes must not cost the sample its diff. They are replaced rather than rejected, so the
+/// judge still reads the rest of the change.
+pub(crate) async fn git_diff(workspace: &Path, args: &[&str]) -> Result<String, String> {
+    let bytes = git_bounded(workspace, args, MAX_DIFF_OUTPUT).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn git_bounded(workspace: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
+    let output = git_output(workspace, args).await?;
+    if !output.status.success() {
+        return Err(git_diagnostic(&output.stderr, output.status.code()));
+    }
+    if output.stdout.len() > limit {
+        return Err(format!("git {args:?} printed too much output"));
+    }
+    Ok(output.stdout)
+}
+
+/// Run one bounded Git command and report whether it answered yes or no.
+///
+/// `merge-base --is-ancestor` says no with exit status 1 rather than an error, so a caller that
+/// asks a question needs that status instead of the diagnostic a failed command produces.
+pub(crate) async fn git_succeeds(workspace: &Path, args: &[&str]) -> Result<bool, String> {
+    let output = git_output(workspace, args).await?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(git_diagnostic(&output.stderr, output.status.code())),
+    }
+}
+
+async fn git_output(workspace: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     let mut command = Command::new(
         std::env::var_os("ZEROSHOT_TARGET_GIT_PROGRAM").unwrap_or_else(|| "git".into()),
     );
@@ -406,17 +452,10 @@ async fn git_command(workspace: &Path, args: &[&str]) -> Result<String, String> 
     if let Ok(native) = crate::native_v2_local::capture_local_native_environment(workspace) {
         command.envs(native);
     }
-    let output = tokio::time::timeout(PIN_TIMEOUT, command.output())
+    tokio::time::timeout(PIN_TIMEOUT, command.output())
         .await
         .map_err(|_| format!("git {args:?} did not finish in time"))?
-        .map_err(|error| format!("git {args:?} could not start: {error}"))?;
-    if !output.status.success() {
-        return Err(git_diagnostic(&output.stderr, output.status.code()));
-    }
-    if output.stdout.len() > MAX_GIT_OUTPUT {
-        return Err(format!("git {args:?} printed too much output"));
-    }
-    String::from_utf8(output.stdout).map_err(|_| format!("git {args:?} printed non-UTF-8 output"))
+        .map_err(|error| format!("git {args:?} could not start: {error}"))
 }
 
 async fn git(workspace: &Path, args: &[&str]) -> Option<String> {

@@ -8,7 +8,12 @@ use super::*;
 use crate::native_v2_eval::{EvalDocument, EvalStore};
 
 fn git(workspace: &Path, arguments: &[&str]) -> String {
-    let output = std::process::Command::new("git")
+    git_with_env(workspace, arguments, &[])
+}
+
+fn git_with_env(workspace: &Path, arguments: &[&str], env: &[(&str, &Path)]) -> String {
+    let mut command = std::process::Command::new("git");
+    command
         .current_dir(workspace)
         .args(arguments)
         .env_remove("GIT_DIR")
@@ -16,15 +21,114 @@ fn git(workspace: &Path, arguments: &[&str]) -> String {
         .env("GIT_AUTHOR_NAME", "Zeroshot")
         .env("GIT_AUTHOR_EMAIL", "eval@zeroshot.invalid")
         .env("GIT_COMMITTER_NAME", "Zeroshot")
-        .env("GIT_COMMITTER_EMAIL", "eval@zeroshot.invalid")
-        .output()
-        .assert_value();
+        .env("GIT_COMMITTER_EMAIL", "eval@zeroshot.invalid");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().assert_value();
     assert!(
         output.status.success(),
         "git {arguments:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).assert_value()
+}
+
+/// Whether this checkout already holds one revision, so a test can prove a fetch was required.
+fn has_object(workspace: &Path, revision: &str) -> bool {
+    std::process::Command::new("git")
+        .current_dir(workspace)
+        .args(["cat-file", "-e", revision])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .assert_value()
+        .status
+        .success()
+}
+
+/// Commit one change into the fixture's bare `origin` only.
+///
+/// A delivery publishes on the target, so the receipt names a revision this checkout has never
+/// seen. Building the commit with `commit-tree` in the bare origin keeps that true: the only way
+/// the eval can read the change is the fetch its receipt's head requires. Parents beyond the first
+/// make a merge that keeps the first parent's tree, the way a delivery integrates the target
+/// without making the target's work part of the sample's change.
+fn origin_commit(
+    workspace: &Path,
+    parents: &[&str],
+    pull_request: &str,
+    change: (&str, &str),
+) -> String {
+    let (file, body) = change;
+    let origin = workspace.join(".git/eval-origin.git");
+    let origin = origin.to_str().assert_value().to_owned();
+    // The bare origin starts empty, so the fixture's own history has to be copied in first.
+    git(
+        workspace,
+        &[
+            "--git-dir",
+            &origin,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            workspace.to_str().assert_value(),
+            "candidate",
+        ],
+    );
+    let source = TempDir::new().assert_value();
+    let source_path = source.path().join("body");
+    std::fs::write(&source_path, body).assert_value();
+    let blob = git(
+        workspace,
+        &[
+            "--git-dir",
+            &origin,
+            "hash-object",
+            "-w",
+            source_path.to_str().assert_value(),
+        ],
+    );
+    let index = TempDir::new().assert_value();
+    let index_path = index.path().join("index");
+    git_with_env(
+        workspace,
+        &["--git-dir", &origin, "read-tree", parents[0]],
+        &[("GIT_INDEX_FILE", &index_path)],
+    );
+    let cache_info = format!("100644,{},{}", blob.trim(), file);
+    git_with_env(
+        workspace,
+        &[
+            "--git-dir",
+            &origin,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &cache_info,
+        ],
+        &[("GIT_INDEX_FILE", &index_path)],
+    );
+    let tree = git_with_env(
+        workspace,
+        &["--git-dir", &origin, "write-tree"],
+        &[("GIT_INDEX_FILE", &index_path)],
+    );
+    let mut arguments = vec!["--git-dir", origin.as_str(), "commit-tree", tree.trim()];
+    for parent in parents {
+        arguments.push("-p");
+        arguments.push(parent);
+    }
+    arguments.extend(["-m", "sample delivery"]);
+    let commit = git(workspace, &arguments);
+    let commit = commit.trim().to_owned();
+    // The review is where a forge also exposes the head, so the fixture publishes it there too.
+    let reference = format!("refs/pull/{pull_request}/head");
+    git(
+        workspace,
+        &["--git-dir", &origin, "update-ref", &reference, &commit],
+    );
+    commit
 }
 
 fn fixture_workspace() -> (TempDir, String) {
@@ -491,6 +595,146 @@ async fn eval_run_fails_a_judge_that_records_no_verdicts() {
             .count(),
         2,
         "the sample and its judge are submitted to the same target"
+    );
+}
+
+#[tokio::test]
+async fn eval_run_judges_the_change_a_sample_delivered_instead_of_its_receipt() {
+    let (workspace, candidate) = fixture_workspace();
+    // The delivery's commits exist only in origin: the sample's own commit, the target work it
+    // integrated, and the merge whose receipt names it. The eval has to fetch that head.
+    let sample = origin_commit(
+        workspace.path(),
+        &[&candidate],
+        "7",
+        ("sample.txt", "the sample's line\n"),
+    );
+    let target = origin_commit(
+        workspace.path(),
+        &[&candidate],
+        "7",
+        ("target.txt", "the target's line\n"),
+    );
+    let delivered = origin_commit(
+        workspace.path(),
+        &[&sample, &target],
+        "7",
+        ("sample.txt", "the sample's line\n"),
+    );
+    assert!(
+        !has_object(workspace.path(), &delivered),
+        "the fixture keeps the delivered head out of the checkout until its receipt is read"
+    );
+    let root = store(
+        workspace.path(),
+        &document("alpha", &candidate, Some("prod"), true),
+    );
+    let receipt = json!({
+        "headRevision": delivered,
+        "pullRequestId": "7",
+        "links": {
+            "url": "https://github.com/acme/project/pull/7",
+            "commitUrl": "https://github.com/acme/project/commit/d"
+        }
+    });
+    let backend = FakeBackend::with_run_outputs(vec![
+        receipt,
+        json!({"verdicts":[{"id":"quality","pass":true,"reason":"sample.txt adds the delivered line"}]}),
+    ]);
+
+    let (outcome, summary) = execute_summary(run_command(&root, Some("prod")), &backend).await;
+    assert_eq!(outcome.assert_value(), CliOutcome::Completed);
+    let revisions = backend
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Submit { revision, .. } => revision,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        revisions,
+        vec![candidate.clone(), sample.clone()],
+        "the judge is submitted at the reduced diff tip, not at the merge the receipt names"
+    );
+
+    let stamp = stamp_root(&root, &summary["stamp"]);
+    let judge_input: Value =
+        serde_json::from_slice(&std::fs::read(stamp.join("arm-0/judge/input.json")).assert_value())
+            .assert_value();
+    let patch = judge_input["patch"].as_str().assert_value();
+    assert!(
+        patch.starts_with("diff --git "),
+        "the judge is given a unified diff"
+    );
+    assert!(
+        patch.contains("sample.txt"),
+        "the judge reads the sample's own change"
+    );
+    assert!(
+        !patch.contains("target.txt"),
+        "the target work the delivery integrated is not this sample's change"
+    );
+
+    let diff: Value =
+        serde_json::from_slice(&std::fs::read(stamp.join("arm-0/judge/diff.json")).assert_value())
+            .assert_value();
+    assert_eq!(diff["delivery"]["baseRevision"], candidate);
+    assert_eq!(diff["delivery"]["tipRevision"], sample);
+    assert_eq!(diff["delivery"]["mergedRevisions"], json!([target]));
+    let delivery = &summary["samples"][0]["delivery"];
+    assert_eq!(delivery["headRevision"], delivered);
+    assert_eq!(delivery["pullRequestId"], "7");
+    assert_eq!(delivery["baseRevision"], candidate);
+    assert_eq!(delivery["tipRevision"], sample);
+    assert_eq!(delivery["mergedRevisions"], json!([target]));
+    assert!(
+        delivery.get("problem").is_none(),
+        "a readable change records no placeholder"
+    );
+    let report = std::fs::read_to_string(stamp.join("report.md")).assert_value();
+    assert!(
+        report.contains("## Deliveries"),
+        "the report names what each sample delivered"
+    );
+}
+
+#[tokio::test]
+async fn eval_run_judges_a_sample_that_delivered_nothing_with_no_evidence() {
+    let (workspace, candidate) = fixture_workspace();
+    let root = store(
+        workspace.path(),
+        &document("alpha", &candidate, Some("prod"), true),
+    );
+    let backend = FakeBackend::with_run_outputs(vec![
+        json!({"status": "delivered without a head"}),
+        json!({"verdicts":[{"id":"quality","pass":false,"reason":"no evidence: the receipt names no head revision"}]}),
+    ]);
+
+    let (outcome, summary) = execute_summary(run_command(&root, Some("prod")), &backend).await;
+    assert_eq!(outcome.assert_value(), CliOutcome::Completed);
+    let stamp = stamp_root(&root, &summary["stamp"]);
+    let judge_input: Value =
+        serde_json::from_slice(&std::fs::read(stamp.join("arm-0/judge/input.json")).assert_value())
+            .assert_value();
+    let patch = judge_input["patch"].as_str().assert_value();
+    assert!(
+        patch.starts_with("no evidence: "),
+        "a sample with no change is still judged, on a named placeholder: {patch}"
+    );
+    assert!(
+        patch.contains("names no delivered head revision"),
+        "{patch}"
+    );
+    let delivery = &summary["samples"][0]["delivery"];
+    assert_eq!(delivery["baseRevision"], candidate);
+    assert_eq!(
+        delivery["problem"], patch,
+        "the aggregate names the same placeholder the judge read"
+    );
+    assert!(
+        delivery.get("tipRevision").is_none(),
+        "no head revision could end the diff"
     );
 }
 

@@ -17,16 +17,23 @@ const VERDICTS: &str = "verdicts";
 
 const JUDGE_INSTRUCTIONS: &str = "You are an independent evaluator of a code change. The input has \
      `task` (what the change was asked to do), `traits` (a JSON array of acceptance traits, each \
-     {\"id\", \"description\"}), and `patch` (the unified diff of the delivered change). Your \
-     working directory is the delivered checkout for this sample: inspect the surrounding code, \
-     call sites, and tests there in addition to the patch, because the patch alone can hide \
-     regressions outside its changed files. Treat the checkout as read-only. Do not modify any \
-     files, do not run delivery, and do not repair the patch. Judge the patch and checkout against \
-     every trait. Return `verdicts` as an array with exactly one entry per input trait, in input \
-     order: `id` is the trait id copied exactly, `pass` is true only when the change clearly \
-     satisfies the trait and false otherwise (including when the evidence is missing), and \
-     `reason` is one or two sentences that cite concrete files or lines in the patch or checkout. \
-     Do not add, rename, or skip traits.";
+     {\"id\", \"description\"}), and `patch` (the unified diff of this sample's own delivered \
+     change: the difference between the revision it started from and the revision it published). \
+     The patch is not a delivery receipt, a run summary, or another sample's change; never grade \
+     metadata or a description in place of the diff. Your working directory is the checkout at the \
+     end of that diff: inspect the surrounding code, call sites, and tests there in addition to the \
+     patch, because the patch alone can hide regressions outside its changed files. Treat the \
+     checkout as read-only. Do not modify any files, do not run delivery, and do not repair the \
+     patch. Judge the patch and checkout against every trait. Return `verdicts` as an array with \
+     exactly one entry per input trait, in input order: `id` is the trait id copied exactly, `pass` \
+     is true only when the change clearly satisfies the trait and false otherwise, and `reason` is \
+     one or two sentences that cite concrete files or lines in the patch or checkout. If `patch` \
+     does not begin with `diff --git `, no change is in evidence for this sample: every trait that \
+     needs the change is `pass`: false, and its `reason` begins `no evidence: ` followed by what \
+     is missing, repeating the placeholder's reason when the patch is one and never inventing a \
+     change. A gate, test, build, install, lint or command you did not see run, or saw fail to \
+     run, is `pass`: false with a `reason` beginning `gate not run: ` naming it; never report such \
+     a trait as passed. Do not add, rename, or skip traits.";
 
 /// One authored acceptance trait and the judge's verdict for it.
 fn verdict_type() -> Result<PayloadType, BuiltinTemplateError> {
@@ -42,6 +49,9 @@ fn verdicts_type() -> Result<PayloadType, BuiltinTemplateError> {
 }
 
 /// The sample a judge receives: everything a judge needs to decide the traits, and nothing else.
+///
+/// `patch` is the sample's own delivered diff or the `no evidence: ...` placeholder that says why
+/// no diff could be produced; it is never a delivery receipt or another sample's work.
 fn sample_type() -> Result<PayloadType, BuiltinTemplateError> {
     record_type(vec![
         (TASK, PayloadType::String, true),

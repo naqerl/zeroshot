@@ -1364,6 +1364,7 @@ fn the_median_of_an_even_measured_population_averages_the_two_middle_values() {
                 target_branch: None,
             },
             target_branch: None,
+            delivery: None,
             status: super::run::SampleStatus::Succeeded,
             reason: None,
             verdicts: Vec::new(),
@@ -1913,5 +1914,558 @@ fn an_arm_whose_usage_is_never_complete_names_that_reason() {
     assert!(
         report.contains("recorded no complete run-wide usage, so its tokens are unmeasured"),
         "{report}"
+    );
+}
+
+#[tokio::test]
+async fn a_sample_is_judged_on_its_own_change_though_its_delivery_merged_the_target() {
+    let workspace = TempDir::new().unwrap();
+    git(
+        workspace.path(),
+        &["init", "--quiet", "--initial-branch=main"],
+    );
+    fs::write(workspace.path().join("base.txt"), "base\n").unwrap();
+    git(workspace.path(), &["add", "base.txt"]);
+    git(workspace.path(), &["commit", "--quiet", "-m", "base"]);
+    let base = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    // The target moves on after the sample was pinned to `base`.
+    git(workspace.path(), &["checkout", "--quiet", "-b", "target"]);
+    fs::write(workspace.path().join("target.txt"), "target\n").unwrap();
+    git(workspace.path(), &["add", "target.txt"]);
+    git(
+        workspace.path(),
+        &["commit", "--quiet", "-m", "target work"],
+    );
+    let target = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    // The sample delivers its own commit and then integrates the target, which is somebody else's
+    // work and must not enter the diff its judge reads.
+    git(
+        workspace.path(),
+        &["checkout", "--quiet", "-b", "sample", &base],
+    );
+    fs::write(workspace.path().join("sample.txt"), "sample\n").unwrap();
+    git(workspace.path(), &["add", "sample.txt"]);
+    git(
+        workspace.path(),
+        &["commit", "--quiet", "-m", "sample work"],
+    );
+    let delivered = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    git(
+        workspace.path(),
+        &["merge", "--quiet", "--no-edit", "target"],
+    );
+    let head = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    let diff = super::diff::delivered_diff(
+        workspace.path(),
+        &base,
+        &json!({"headRevision": head, "pullRequestId": "7"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(diff.base, base, "the diff begins at the sample's own pin");
+    assert_eq!(
+        diff.tip, delivered,
+        "the diff ends at the sample's own commit, not at the merge that integrated the target"
+    );
+    assert_eq!(diff.merged, vec![target]);
+    assert!(diff.patch.contains("sample.txt"));
+    assert!(
+        !diff.patch.contains("target.txt"),
+        "the target's work must not be graded as this sample's change"
+    );
+}
+
+#[tokio::test]
+async fn a_change_larger_than_a_revision_name_is_still_read_as_a_patch() {
+    let workspace = TempDir::new().unwrap();
+    git(
+        workspace.path(),
+        &["init", "--quiet", "--initial-branch=main"],
+    );
+    fs::write(workspace.path().join("base.txt"), "base\n").unwrap();
+    git(workspace.path(), &["add", "base.txt"]);
+    git(workspace.path(), &["commit", "--quiet", "-m", "base"]);
+    let base = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    // The pin budget bounds a revision name, and a real change is routinely larger than one.
+    let body = "the sample wrote this line\n".repeat(4096);
+    fs::write(workspace.path().join("large.txt"), &body).unwrap();
+    git(workspace.path(), &["add", "large.txt"]);
+    git(
+        workspace.path(),
+        &["commit", "--quiet", "-m", "large change"],
+    );
+    let head = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    let diff = super::diff::delivered_diff(
+        workspace.path(),
+        &base,
+        &json!({"headRevision": head, "pullRequestId": "3"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        diff.patch.len() > 90 * 1024,
+        "a change of {} bytes is read whole instead of being refused as too much output",
+        body.len()
+    );
+    assert!(diff.patch.contains("large.txt"));
+}
+
+#[tokio::test]
+async fn a_sample_whose_head_cannot_be_resolved_names_the_revision_it_could_not_read() {
+    let workspace = TempDir::new().unwrap();
+    git(
+        workspace.path(),
+        &["init", "--quiet", "--initial-branch=main"],
+    );
+    fs::write(workspace.path().join("base.txt"), "base\n").unwrap();
+    git(workspace.path(), &["add", "base.txt"]);
+    git(workspace.path(), &["commit", "--quiet", "-m", "base"]);
+    let base = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    let head = "c".repeat(40);
+
+    let problem = super::diff::delivered_diff(
+        workspace.path(),
+        &base,
+        &json!({"headRevision": head, "pullRequestId": "12"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(problem.base, base);
+    assert_eq!(problem.tip, None, "an unreadable head has no diff tip");
+    let placeholder = problem.placeholder();
+    assert!(placeholder.starts_with("no evidence: "), "{placeholder}");
+    assert!(
+        placeholder.contains(&head),
+        "the placeholder names the revision that could not be read: {placeholder}"
+    );
+}
+
+#[tokio::test]
+async fn a_declared_diff_is_the_change_its_judge_reads() {
+    let workspace = TempDir::new().unwrap();
+    let base = "a".repeat(40);
+    let patch = "diff --git a/sample.txt b/sample.txt\nnew file mode 100644\n--- /dev/null\n+++ b/sample.txt\n@@ -0,0 +1 @@\n+delivered\n";
+
+    let diff = super::diff::delivered_diff(workspace.path(), &base, &json!({"patch": patch}))
+        .await
+        .unwrap();
+    assert_eq!(
+        diff.patch, patch,
+        "a declared patch is already the change and reaches the judge verbatim"
+    );
+    assert_eq!(diff.base, base);
+    assert_eq!(
+        diff.tip, base,
+        "a declared patch names no delivery revision, so the judge stays on the pin"
+    );
+    assert!(diff.merged.is_empty());
+}
+
+#[tokio::test]
+async fn a_declared_patch_that_is_not_a_unified_diff_is_no_evidence() {
+    let workspace = TempDir::new().unwrap();
+    let base = "b".repeat(40);
+
+    let empty = super::diff::delivered_diff(workspace.path(), &base, &json!({"patch": "  "}))
+        .await
+        .unwrap_err();
+    assert_eq!(empty.base, base);
+    assert_eq!(empty.tip, Some(base.clone()));
+    assert!(empty.placeholder().starts_with("no evidence: "));
+    assert!(
+        empty.placeholder().contains("empty"),
+        "an empty declared patch says why: {}",
+        empty.placeholder()
+    );
+
+    let legacy = super::diff::delivered_diff(workspace.path(), &base, &json!({"patch": "legacy"}))
+        .await
+        .unwrap_err();
+    assert!(
+        legacy.placeholder().starts_with("no evidence: "),
+        "{}",
+        legacy.placeholder()
+    );
+    assert!(
+        legacy.placeholder().contains("does not begin with"),
+        "a patch that is not a unified diff says so: {}",
+        legacy.placeholder()
+    );
+    assert!(
+        legacy.placeholder().contains("diff --git"),
+        "{}",
+        legacy.placeholder()
+    );
+
+    // Neither a patch nor a receipt: the placeholder names the missing head, not an empty change.
+    let absent = super::diff::delivered_diff(workspace.path(), &base, &json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(absent.tip, None);
+    assert!(
+        absent
+            .placeholder()
+            .contains("names no delivered head revision"),
+        "{}",
+        absent.placeholder()
+    );
+}
+
+#[tokio::test]
+async fn two_arms_diff_from_their_own_pins_and_never_share_a_change() {
+    let workspace = TempDir::new().unwrap();
+    git(
+        workspace.path(),
+        &["init", "--quiet", "--initial-branch=main"],
+    );
+    fs::write(workspace.path().join("base.txt"), "base\n").unwrap();
+    git(workspace.path(), &["add", "base.txt"]);
+    git(workspace.path(), &["commit", "--quiet", "-m", "base"]);
+    let root = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    // Each arm is pinned to a commit of its own and delivers one file that no other arm wrote.
+    git(workspace.path(), &["checkout", "--quiet", "-b", "baseline"]);
+    fs::write(workspace.path().join("baseline.txt"), "baseline\n").unwrap();
+    git(workspace.path(), &["add", "baseline.txt"]);
+    git(
+        workspace.path(),
+        &["commit", "--quiet", "-m", "baseline pin"],
+    );
+    let baseline_base = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    fs::write(
+        workspace.path().join("baseline-change.txt"),
+        "baseline change\n",
+    )
+    .unwrap();
+    git(workspace.path(), &["add", "baseline-change.txt"]);
+    git(
+        workspace.path(),
+        &["commit", "--quiet", "-m", "baseline change"],
+    );
+    let baseline_head = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    git(
+        workspace.path(),
+        &["checkout", "--quiet", "-b", "candidate", &root],
+    );
+    fs::write(workspace.path().join("candidate.txt"), "candidate\n").unwrap();
+    git(workspace.path(), &["add", "candidate.txt"]);
+    git(
+        workspace.path(),
+        &["commit", "--quiet", "-m", "candidate pin"],
+    );
+    let candidate_base = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    fs::write(
+        workspace.path().join("candidate-change.txt"),
+        "candidate change\n",
+    )
+    .unwrap();
+    git(workspace.path(), &["add", "candidate-change.txt"]);
+    git(
+        workspace.path(),
+        &["commit", "--quiet", "-m", "candidate change"],
+    );
+    let candidate_head = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    let baseline = super::diff::delivered_diff(
+        workspace.path(),
+        &baseline_base,
+        &json!({"headRevision": baseline_head}),
+    )
+    .await
+    .unwrap();
+    let candidate = super::diff::delivered_diff(
+        workspace.path(),
+        &candidate_base,
+        &json!({"headRevision": candidate_head}),
+    )
+    .await
+    .unwrap();
+
+    assert_ne!(
+        baseline.patch, candidate.patch,
+        "two arms never share a diff"
+    );
+    assert_eq!(
+        baseline.base, baseline_base,
+        "each diff starts at its own pin"
+    );
+    assert_eq!(baseline.tip, baseline_head);
+    assert_eq!(
+        candidate.base, candidate_base,
+        "each diff starts at its own pin"
+    );
+    assert_eq!(candidate.tip, candidate_head);
+    assert!(baseline.patch.contains("baseline-change.txt"));
+    assert!(
+        !baseline.patch.contains("candidate-change.txt")
+            && !baseline.patch.contains("candidate.txt"),
+        "the baseline judge never reads the candidate's change or pin"
+    );
+    assert!(candidate.patch.contains("candidate-change.txt"));
+    assert!(
+        !candidate.patch.contains("baseline-change.txt")
+            && !candidate.patch.contains("baseline.txt"),
+        "the candidate judge never reads the baseline's change or pin"
+    );
+}
+
+#[tokio::test]
+async fn a_base_that_is_not_an_ancestor_of_the_head_is_no_evidence() {
+    let workspace = TempDir::new().unwrap();
+    git(
+        workspace.path(),
+        &["init", "--quiet", "--initial-branch=main"],
+    );
+    fs::write(workspace.path().join("base.txt"), "base\n").unwrap();
+    git(workspace.path(), &["add", "base.txt"]);
+    git(workspace.path(), &["commit", "--quiet", "-m", "base"]);
+    let root = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    // The sample was pinned to a commit on another line of history than the one it delivered.
+    git(
+        workspace.path(),
+        &["checkout", "--quiet", "-b", "unrelated", &root],
+    );
+    fs::write(workspace.path().join("unrelated.txt"), "unrelated\n").unwrap();
+    git(workspace.path(), &["add", "unrelated.txt"]);
+    git(
+        workspace.path(),
+        &["commit", "--quiet", "-m", "unrelated work"],
+    );
+    let base = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    git(
+        workspace.path(),
+        &["checkout", "--quiet", "--detach", &root],
+    );
+    fs::write(workspace.path().join("change.txt"), "delivered\n").unwrap();
+    git(workspace.path(), &["add", "change.txt"]);
+    git(
+        workspace.path(),
+        &["commit", "--quiet", "-m", "delivered work"],
+    );
+    let head = git(workspace.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    let problem =
+        super::diff::delivered_diff(workspace.path(), &base, &json!({"headRevision": head}))
+            .await
+            .unwrap_err();
+    assert_eq!(problem.base, base);
+    assert_eq!(problem.tip, Some(head.clone()));
+    let placeholder = problem.placeholder();
+    assert!(placeholder.starts_with("no evidence: "), "{placeholder}");
+    assert!(
+        placeholder.contains(&base) && placeholder.contains(&head),
+        "the placeholder names both revisions it could not connect: {placeholder}"
+    );
+}
+
+#[test]
+fn a_pass_that_reports_missing_evidence_is_downgraded_once() {
+    use super::run::{JudgeResult, SampleStatus, Verdict, normalize_judge};
+
+    // The exact reason the motivating stamp recorded for its false pass: the missing evidence is
+    // named at the end of the sentence, after the trait's own discussion.
+    let unreachable = "The dependency install for the full gate could not be completed because the \
+                       npm registry is unreachable from this runtime";
+    let mut judge = JudgeResult {
+        run_id: "judge".to_owned(),
+        status: SampleStatus::Succeeded,
+        verdicts: vec![
+            Verdict {
+                id: "c5".to_owned(),
+                pass: true,
+                reason: unreachable.to_owned(),
+            },
+            Verdict {
+                id: "tests".to_owned(),
+                pass: true,
+                reason: "the new test covers the change".to_owned(),
+            },
+            Verdict {
+                id: "style".to_owned(),
+                pass: false,
+                reason: "no evidence: the patch is empty".to_owned(),
+            },
+            Verdict {
+                id: "lint".to_owned(),
+                pass: true,
+                reason: "the change reads cleanly, though the lint gate did not run here"
+                    .to_owned(),
+            },
+        ],
+        reason: None,
+    };
+    normalize_judge(&mut judge);
+    assert!(
+        !judge.verdicts[0].pass,
+        "a pass whose reason names a gate that could not run is not a pass"
+    );
+    assert_eq!(
+        judge.verdicts[0].reason,
+        format!("no evidence: {unreachable}"),
+        "the judge's own words are kept behind the shared prefix"
+    );
+    assert!(judge.verdicts[1].pass, "an evidenced pass is left alone");
+    assert_eq!(judge.verdicts[1].reason, "the new test covers the change");
+    assert_eq!(
+        judge.verdicts[2].reason, "no evidence: the patch is empty",
+        "a failed verdict is never prefixed again"
+    );
+    assert!(
+        !judge.verdicts[3].pass,
+        "a gate that did not run is not a pass even when the change itself reads well"
+    );
+    assert_eq!(
+        judge.verdicts[3].reason,
+        "no evidence: the change reads cleanly, though the lint gate did not run here"
+    );
+
+    normalize_judge(&mut judge);
+    assert_eq!(
+        judge.verdicts[0].reason,
+        format!("no evidence: {unreachable}"),
+        "the downgrade is applied once"
+    );
+}
+
+#[test]
+fn the_report_names_each_delivery_and_the_placeholder_its_judge_read() {
+    use super::run::{
+        Delivery, DiffRecord, JUDGE_DIFF_ARTIFACT, JUDGE_DIRECTORY, sample_directory, write_json,
+    };
+
+    let evaluation = judged_document("alpha", 1, json!([{"id": "quality", "weight": 1.0}]));
+    let stamp = TempDir::new().unwrap();
+    let mut delivered = succeeded("run-delivered", None, None);
+    delivered.output = Some(json!({
+        "headRevision": "d".repeat(40),
+        "pullRequestId": "7",
+        "links": {
+            "url": "https://example.test/acme/project/pull/7",
+            "commitUrl": "https://example.test/acme/project/commit/d"
+        }
+    }));
+    record_sample(
+        stamp.path(),
+        RecordedSample {
+            arm: "baseline",
+            sample: 0,
+            result: delivered,
+            verdicts: &[("quality", true)],
+        },
+    );
+    let placeholder = "no evidence: the sample's output names no delivered head revision";
+    let directory = sample_directory(stamp.path(), "baseline", 0);
+    write_json(
+        &directory.join(JUDGE_DIRECTORY).join(JUDGE_DIFF_ARTIFACT),
+        &DiffRecord {
+            delivery: Delivery {
+                head_revision: Some("d".repeat(40)),
+                pull_request_id: Some("7".to_owned()),
+                url: Some("https://example.test/acme/project/pull/7".to_owned()),
+                commit_url: Some("https://example.test/acme/project/commit/d".to_owned()),
+                base_revision: Some("a".repeat(40)),
+                tip_revision: None,
+                problem: Some(placeholder.to_owned()),
+                ..Delivery::default()
+            },
+            patch: placeholder.to_owned(),
+        },
+    )
+    .unwrap();
+    // An older stamp has no `judge/diff.json`, so its delivery is read back from the receipt in
+    // the sample's own output.
+    let mut legacy = succeeded("run-candidate", None, None);
+    legacy.output = Some(json!({"headRevision": "e".repeat(40)}));
+    record_sample(
+        stamp.path(),
+        RecordedSample {
+            arm: "candidate",
+            sample: 0,
+            result: legacy,
+            verdicts: &[("quality", true)],
+        },
+    );
+
+    let summary = reduce(&evaluation, stamp.path());
+    let baseline = &summary.samples[0];
+    let delivery = baseline.delivery.as_ref().expect("the recorded delivery");
+    assert_eq!(
+        delivery.head_revision.as_deref(),
+        Some("d".repeat(40).as_str())
+    );
+    assert_eq!(delivery.pull_request_id.as_deref(), Some("7"));
+    assert_eq!(
+        delivery.url.as_deref(),
+        Some("https://example.test/acme/project/pull/7")
+    );
+    assert_eq!(
+        delivery.base_revision.as_deref(),
+        Some("a".repeat(40).as_str())
+    );
+    assert_eq!(delivery.problem.as_deref(), Some(placeholder));
+    let legacy = summary.samples[1]
+        .delivery
+        .as_ref()
+        .expect("a stamp without a diff artifact keeps its recorded receipt");
+    assert_eq!(
+        legacy.head_revision.as_deref(),
+        Some("e".repeat(40).as_str())
+    );
+    assert_eq!(
+        legacy.base_revision, None,
+        "a receipt alone records no diff provenance"
+    );
+
+    let report = super::run::report(&summary);
+    let deliveries = report
+        .split("## Deliveries")
+        .nth(1)
+        .expect("the report has a deliveries section")
+        .split("## Verdicts")
+        .next()
+        .unwrap();
+    assert!(deliveries.contains("https://example.test/acme/project/pull/7"));
+    assert!(deliveries.contains(placeholder));
+    assert!(
+        deliveries.contains("| candidate | 0 | eeeeeeee"),
+        "the legacy sample's receipt is reported without diff columns it never recorded"
     );
 }

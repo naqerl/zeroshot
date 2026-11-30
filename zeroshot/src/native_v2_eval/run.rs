@@ -7,6 +7,7 @@
 //! runs/<slug>/<stamp>/<arm>-<sample>/input.json
 //! runs/<slug>/<stamp>/<arm>-<sample>/source.json
 //! runs/<slug>/<stamp>/<arm>-<sample>/result.json
+//! runs/<slug>/<stamp>/<arm>-<sample>/judge/diff.json
 //! runs/<slug>/<stamp>/<arm>-<sample>/judge/input.json
 //! runs/<slug>/<stamp>/<arm>-<sample>/judge/result.json
 //! runs/<slug>/<stamp>/graph.json
@@ -49,6 +50,8 @@ pub(crate) const SOURCE_ARTIFACT: &str = "source.json";
 pub(crate) const RESULT_ARTIFACT: &str = "result.json";
 /// Directory holding the judge's own input and result.
 pub(crate) const JUDGE_DIRECTORY: &str = "judge";
+/// File name of the delivery evidence and the patch derived from it.
+pub(crate) const JUDGE_DIFF_ARTIFACT: &str = "diff.json";
 /// File name of the patch and traits handed to the judge.
 pub(crate) const JUDGE_INPUT_ARTIFACT: &str = "input.json";
 /// File name of the judge's verdicts.
@@ -91,7 +94,8 @@ pub struct JudgeInput {
     pub task: String,
     /// The eval's criteria as the judge graph's `traits` string.
     pub traits: String,
-    /// The delivered patch, or the sample's recorded output when it delivered no patch field.
+    /// The patch of this sample's own delivered change, or a `no evidence: ...` placeholder
+    /// naming why no change could be read.
     pub patch: String,
 }
 
@@ -138,6 +142,96 @@ pub struct JudgeResult {
     pub reason: Option<String>,
 }
 
+/// The delivery one sample recorded and the diff derived from it.
+///
+/// The delivery fields are the sample's own recorded receipt, carried into the aggregate so a
+/// reader of `summary.json` alone can find the review and the revision a sample published. The
+/// diff fields say which change the judge was actually given; `problem` is the exact
+/// `no evidence: ...` placeholder it read when no patch could be produced.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Delivery {
+    /// The revision the sample's delivery published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_revision: Option<String>,
+    /// The pull request that received the delivery, when it opened one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request_id: Option<String>,
+    /// The review's public URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The review's public commit URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_url: Option<String>,
+    /// The revision the sample was pinned to, which begins the diff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
+    /// The revision the diff ends at, which is where the judge was submitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_revision: Option<String>,
+    /// Merged parents the diff reduction removed from the delivered head.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_revisions: Vec<String>,
+    /// The exact `no evidence: ...` placeholder the judge read instead of a patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+impl Delivery {
+    /// Read the delivery receipt a sample's terminal output records.
+    ///
+    /// Only a receipt that names a head revision carries delivery evidence. An old stamp predates
+    /// `judge/diff.json`, so this is also how its recorded receipt is regenerated for the report
+    /// instead of inventing diff provenance it never recorded.
+    pub(crate) fn recorded(output: &Value) -> Option<Self> {
+        let head = output.get("headRevision")?.as_str()?.trim();
+        if head.is_empty() {
+            return None;
+        }
+        let links = output.get("links");
+        Some(Self {
+            head_revision: Some(head.to_owned()),
+            pull_request_id: string_field(output, "pullRequestId"),
+            url: links.and_then(|links| string_field(links, "url")),
+            commit_url: links.and_then(|links| string_field(links, "commitUrl")),
+            ..Self::default()
+        })
+    }
+
+    /// Keep the record when it says anything about the change the sample was judged on.
+    ///
+    /// A sample that judged a declared patch has no receipt, but it still records the base and tip
+    /// its diff spans, so the aggregate can name the revision the judge inspected without
+    /// pretending a delivery happened.
+    fn evidence(self) -> Option<Self> {
+        (self.head_revision.is_some()
+            || self.pull_request_id.is_some()
+            || self.base_revision.is_some()
+            || self.tip_revision.is_some()
+            || self.problem.is_some())
+        .then_some(self)
+    }
+}
+
+/// The artifact `judge/diff.json`: the sample's delivery evidence and the exact patch judged.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DiffRecord {
+    /// The delivery the sample recorded and the diff derived from it.
+    pub delivery: Delivery,
+    /// The exact patch handed to the judge, or its `no evidence: ...` placeholder.
+    pub patch: String,
+}
+
+fn string_field(value: &Value, field: &str) -> Option<String> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
 /// One sample's contribution to the aggregate.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -153,6 +247,9 @@ pub struct SampleSummary {
     /// up once the stamp is no longer needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_branch: Option<SourceBranchId>,
+    /// The delivery this sample recorded and the change its judge read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
     pub status: SampleStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -685,6 +782,7 @@ pub(crate) struct SampleEvidence {
     pub source: ArmSource,
     pub result: SampleResult,
     pub judge: Option<JudgeResult>,
+    pub delivery: Option<Delivery>,
 }
 
 /// Whether a sample still owes a judge result before its evidence is terminal.
@@ -711,10 +809,21 @@ pub(crate) fn read_evidence(
     } else {
         None
     };
+    let delivery = match read_result::<DiffRecord>(
+        &directory.join(JUDGE_DIRECTORY).join(JUDGE_DIFF_ARTIFACT),
+    )? {
+        Some(record) => record.delivery.evidence(),
+        None => result
+            .output
+            .as_ref()
+            .and_then(Delivery::recorded)
+            .and_then(Delivery::evidence),
+    };
     Ok(Some(SampleEvidence {
         source,
         result,
         judge,
+        delivery,
     }))
 }
 
@@ -800,6 +909,7 @@ pub(crate) fn sample_summary(
         source,
         result,
         judge,
+        delivery,
     } = evidence;
     let mut status = result.status;
     let mut reason = result.reason.clone();
@@ -827,6 +937,7 @@ pub(crate) fn sample_summary(
         sample,
         run_id: result.run_id,
         target_branch: source.target_branch.clone(),
+        delivery,
         source,
         status,
         reason,
@@ -840,12 +951,91 @@ pub(crate) fn sample_summary(
     }
 }
 
+/// Phrases with which a judge reports that it had no evidence to judge, lowercased.
+///
+/// They are fixed rather than inferred: a pass whose reason says the change was unavailable, or
+/// that a gate it needed never ran, is a contradiction, and scoring it as a pass rewards a judge
+/// for never looking. A reason can name the missing evidence anywhere, because a judge often
+/// describes the trait before admitting what it could not check.
+const NO_EVIDENCE_PHRASES: &[&str] = &[
+    // The change itself was missing or unreadable.
+    "no evidence",
+    "no diff",
+    "no patch",
+    "no change",
+    "no delivered change",
+    "missing evidence",
+    "missing diff",
+    "missing patch",
+    "not provided",
+    "not available",
+    "unavailable",
+    "insufficient evidence",
+    "nothing to review",
+    "nothing to judge",
+    "could not be completed",
+    "could not be reviewed",
+    "could not be verified",
+    "could not review",
+    "could not verify",
+    "cannot be completed",
+    "cannot be reviewed",
+    "cannot be verified",
+    "cannot review",
+    "cannot verify",
+    "unable to review",
+    "unable to verify",
+    // A gate, test, build, install, lint, command or CI did not run, or could not run, so the
+    // evidence it would have produced does not exist.
+    "did not run",
+    "did not execute",
+    "did not complete",
+    "was not run",
+    "was not executed",
+    "was not completed",
+    "gate not run",
+    "never ran",
+    "not run",
+    "not executed",
+    "not completed",
+    "skipped",
+    "could not run",
+    "could not execute",
+    "could not complete",
+    "cannot run",
+    "cannot execute",
+    "cannot complete",
+    "unable to run",
+    "unable to execute",
+];
+
 /// Fail a judge that reported no verdict, so recording it cannot report an unscored sample.
+///
+/// A pass whose own reason says the evidence was unavailable is downgraded once: the trait did not
+/// pass, and the reason keeps the same `no evidence: ` prefix the judge's input used so the
+/// aggregate distinguishes an unavailable change from a judged failure. A judge that recorded no
+/// verdicts keeps the existing failure, which is not a downgrade.
 pub(crate) fn normalize_judge(judge: &mut JudgeResult) {
     if judge.status == SampleStatus::Succeeded && judge.verdicts.is_empty() {
         judge.status = SampleStatus::Failed;
         judge.reason = Some("it recorded no verdicts".to_owned());
     }
+    for verdict in &mut judge.verdicts {
+        if verdict.pass && reports_no_evidence(&verdict.reason) {
+            verdict.pass = false;
+            let reason = verdict.reason.trim_start();
+            if !reason.starts_with(super::diff::NO_EVIDENCE_PREFIX) {
+                verdict.reason = format!("{}{reason}", super::diff::NO_EVIDENCE_PREFIX);
+            }
+        }
+    }
+}
+
+fn reports_no_evidence(reason: &str) -> bool {
+    let reason = reason.to_lowercase();
+    NO_EVIDENCE_PHRASES
+        .iter()
+        .any(|phrase| reason.contains(phrase))
 }
 
 /// Read one JSON artifact; `None` when it was never published.
@@ -971,14 +1161,6 @@ fn truncate_patch(patch: &str) -> String {
     let mut truncated = patch[..end].to_owned();
     truncated.push_str(TRUNCATED_MARKER);
     truncated
-}
-
-/// The patch one sample delivered: its terminal `patch` field, or its whole recorded output.
-pub(crate) fn sample_patch(output: &Value) -> String {
-    match output.get("patch").and_then(Value::as_str) {
-        Some(patch) => patch.to_owned(),
-        None => serde_json::to_string_pretty(output).unwrap_or_else(|_| output.to_string()),
-    }
 }
 
 /// Parse the verdicts a judge run returned, failing on a malformed or unaddressable judge output.
@@ -1538,6 +1720,50 @@ pub(crate) fn report(summary: &RunSummary) -> String {
                 .target_branch
                 .as_ref()
                 .map_or("n/a", |branch| branch.as_str()),
+        );
+    }
+    report.push('\n');
+    let _ = writeln!(report, "## Deliveries");
+    report.push('\n');
+    let _ = writeln!(
+        report,
+        "The receipt each sample's delivery recorded and the change its judge read. A sample with \
+         no receipt is absent rather than shown as a delivery that never happened."
+    );
+    report.push('\n');
+    let _ = writeln!(
+        report,
+        "| Arm | Sample | Head revision | Pull request | Base revision | Diff tip | Merged \
+         revisions | Review | Commit | Diff |"
+    );
+    let _ = writeln!(
+        report,
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+    );
+    for sample in &summary.samples {
+        let Some(delivery) = &sample.delivery else {
+            continue;
+        };
+        let _ = writeln!(
+            report,
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            sample.arm,
+            sample.sample,
+            delivery.head_revision.as_deref().unwrap_or("n/a"),
+            delivery
+                .pull_request_id
+                .as_deref()
+                .map_or_else(|| "n/a".to_owned(), |id| format!("#{id}"),),
+            delivery.base_revision.as_deref().unwrap_or("n/a"),
+            delivery.tip_revision.as_deref().unwrap_or("n/a"),
+            if delivery.merged_revisions.is_empty() {
+                "n/a".to_owned()
+            } else {
+                delivery.merged_revisions.join(", ")
+            },
+            delivery.url.as_deref().unwrap_or("n/a"),
+            delivery.commit_url.as_deref().unwrap_or("n/a"),
+            escape_cell(delivery.problem.as_deref().unwrap_or("delivered")),
         );
     }
     report.push('\n');
