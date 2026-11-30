@@ -712,3 +712,373 @@ fn retire_result_keeps_the_failed_attempt_beside_the_canonical_result() {
         b"{\"status\":\"failed\"}"
     );
 }
+
+/// The fixture document with a judge and the given criteria, so its samples can be scored.
+fn judged_document(slug: &str, runs_per_arm: u32, criteria: Value) -> EvalDocument {
+    serde_json::from_value(json!({
+        "schema": "zeroshot.eval/v1",
+        "slug": slug,
+        "description": format!("{slug} description"),
+        "runsPerArm": runs_per_arm,
+        "input": {"task": "repair the fixture"},
+        "judge": {"template": "eval-judge"},
+        "scoring": {
+            "criteria": criteria,
+            "baseline": "baseline",
+            "candidate": "candidate"
+        },
+        "arms": [
+            arm("baseline", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            arm("candidate", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        ]
+    }))
+    .expect("judged fixture document")
+}
+
+/// One sample's recorded evidence, published exactly as a pass leaves it on disk.
+fn record_sample(
+    stamp: &std::path::Path,
+    arm: &str,
+    sample: u32,
+    result: &super::run::SampleResult,
+    verdicts: &[(&str, bool)],
+) {
+    use super::config::ArmSource;
+    use super::run::{
+        JUDGE_DIRECTORY, JUDGE_RESULT_ARTIFACT, JudgeResult, RESULT_ARTIFACT, SOURCE_ARTIFACT,
+        SampleStatus, Verdict, sample_directory, write_json,
+    };
+
+    let directory = sample_directory(stamp, arm, sample);
+    fs::create_dir_all(directory.join(JUDGE_DIRECTORY)).unwrap();
+    write_json(
+        &directory.join(SOURCE_ARTIFACT),
+        &ArmSource {
+            branch: None,
+            revision: None,
+        },
+    )
+    .unwrap();
+    write_json(&directory.join(RESULT_ARTIFACT), result).unwrap();
+    let judge = JudgeResult {
+        run_id: format!("judge-{arm}-{sample}"),
+        status: SampleStatus::Succeeded,
+        verdicts: verdicts
+            .iter()
+            .map(|(id, pass)| Verdict {
+                id: (*id).to_owned(),
+                pass: *pass,
+                reason: String::new(),
+            })
+            .collect(),
+        reason: None,
+    };
+    write_json(
+        &directory.join(JUDGE_DIRECTORY).join(JUDGE_RESULT_ARTIFACT),
+        &judge,
+    )
+    .unwrap();
+}
+
+/// A succeeded sample whose status reported this much time and usage.
+fn succeeded(
+    run_id: &str,
+    duration_ms: Option<u64>,
+    usage: Option<openengine_cluster_protocol::TokenUsage>,
+) -> super::run::SampleResult {
+    super::run::SampleResult {
+        run_id: run_id.to_owned(),
+        status: super::run::SampleStatus::Succeeded,
+        output: Some(json!({"patch": "diff --git a/x b/x"})),
+        reason: None,
+        duration_ms,
+        usage,
+    }
+}
+
+/// Run-wide usage with only the counters this fixture needs.
+fn usage(input_tokens: u64, output_tokens: u64) -> openengine_cluster_protocol::TokenUsage {
+    use openengine_cluster_protocol::{TokenCount, TokenUsage};
+
+    TokenUsage {
+        input_tokens: TokenCount::new(input_tokens).unwrap(),
+        output_tokens: TokenCount::new(output_tokens).unwrap(),
+        cache_read_input_tokens: None,
+        cache_creation_input_tokens: None,
+        complete: true,
+    }
+}
+
+/// Reduce a stamp's recorded evidence the way both a live and a resumed pass do.
+fn reduce(document: &EvalDocument, stamp: &std::path::Path) -> super::run::RunSummary {
+    let (samples, complete) = super::run::summary_from_evidence(document, stamp).unwrap();
+    assert!(complete, "every declared sample recorded terminal evidence");
+    super::run::summarize(document, "stamp", "prod", samples)
+}
+
+fn close(actual: Option<f64>, expected: f64) {
+    let actual = actual.expect("a reported value");
+    assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+}
+
+#[test]
+fn quality_is_the_mean_of_each_sample_pass_rate() {
+    let evaluation = judged_document(
+        "alpha",
+        2,
+        json!([
+            {"id": "quality", "description": "Review quality", "weight": 2.0},
+            {"id": "tests", "description": "Tests included", "weight": 1.0}
+        ]),
+    );
+    let stamp = TempDir::new().unwrap();
+    let recorded_usage = usage(100, 20);
+    record_sample(
+        stamp.path(),
+        "baseline",
+        0,
+        &succeeded("run-b0", Some(10_000), Some(recorded_usage.clone())),
+        &[("quality", true), ("tests", true)],
+    );
+    record_sample(
+        stamp.path(),
+        "baseline",
+        1,
+        &succeeded("run-b1", Some(20_000), Some(recorded_usage.clone())),
+        &[("tests", true)],
+    );
+    record_sample(
+        stamp.path(),
+        "candidate",
+        0,
+        &succeeded("run-c0", Some(10_000), Some(recorded_usage.clone())),
+        &[("quality", true), ("tests", true)],
+    );
+    record_sample(
+        stamp.path(),
+        "candidate",
+        1,
+        &succeeded("run-c1", Some(20_000), Some(recorded_usage)),
+        &[("quality", true), ("tests", true)],
+    );
+
+    let summary = reduce(&evaluation, stamp.path());
+    let baseline = &summary.arms[0];
+    // Sample 0 passed every criterion; sample 1 omitted the weight-2 criterion, so it scores the
+    // weight it did pass. Averaging the two samples gives 2/3, which pooling every verdict into one
+    // weighted score would have reported as a perfect 1.00.
+    assert_eq!(summary.samples[1].score, Some(1.0 / 3.0));
+    close(baseline.score, 2.0 / 3.0);
+    assert_eq!(
+        baseline.score_median, baseline.score,
+        "two measured samples make the median the mean"
+    );
+    assert_eq!(baseline.measured, 2);
+    assert_eq!(baseline.duration_ms_mean, Some(15_000.0));
+    assert_eq!(baseline.duration_ms_median, Some(15_000.0));
+    assert_eq!(baseline.samples, 2);
+    assert_eq!(baseline.succeeded, 2);
+    assert_eq!(baseline.verdicts, 3, "raw counts still describe every verdict");
+    assert_eq!(summary.arms[1].score, Some(1.0));
+    assert_eq!(summary.samples[0].usage, Some(usage(100, 20)));
+    assert_eq!(summary.baseline.as_deref(), Some("baseline"));
+}
+
+#[test]
+fn a_missing_criterion_scores_as_not_passed() {
+    let evaluation = judged_document(
+        "alpha",
+        2,
+        json!([
+            {"id": "quality", "weight": 1.0},
+            {"id": "tests", "weight": 3.0}
+        ]),
+    );
+    let stamp = TempDir::new().unwrap();
+    record_sample(
+        stamp.path(),
+        "baseline",
+        0,
+        &succeeded("run-b0", None, None),
+        &[("quality", true)],
+    );
+    record_sample(
+        stamp.path(),
+        "baseline",
+        1,
+        &succeeded("run-b1", None, None),
+        &[("quality", true), ("tests", true)],
+    );
+    record_sample(
+        stamp.path(),
+        "candidate",
+        0,
+        &succeeded("run-c0", None, None),
+        &[("quality", true), ("tests", true)],
+    );
+    record_sample(
+        stamp.path(),
+        "candidate",
+        1,
+        &succeeded("run-c1", None, None),
+        &[("quality", true), ("tests", true)],
+    );
+
+    let summary = reduce(&evaluation, stamp.path());
+    assert_eq!(
+        summary.samples[0].score,
+        Some(0.25),
+        "only the weight-1 criterion passed, and the weight-3 one counts as not passed"
+    );
+    close(summary.arms[0].score, (0.25 + 1.0) / 2.0);
+    assert_eq!(
+        summary.arms[0].measured, 0,
+        "a sample that recorded no time is not measured"
+    );
+    assert_eq!(summary.arms[0].duration_ms_mean, None);
+    assert_eq!(summary.arms[0].duration_ms_median, None);
+}
+
+#[test]
+fn the_report_shows_each_sample_and_explains_every_missing_measurement() {
+    let evaluation = judged_document(
+        "alpha",
+        2,
+        json!([
+            {"id": "quality", "weight": 1.0},
+            {"id": "tests", "weight": 1.0}
+        ]),
+    );
+    let stamp = TempDir::new().unwrap();
+    record_sample(
+        stamp.path(),
+        "baseline",
+        0,
+        &succeeded("run-b0", None, None),
+        &[("quality", true), ("tests", true)],
+    );
+    record_sample(
+        stamp.path(),
+        "baseline",
+        1,
+        &succeeded("run-b1", None, None),
+        &[("quality", true), ("tests", false)],
+    );
+    record_sample(
+        stamp.path(),
+        "candidate",
+        0,
+        &succeeded("run-c0", Some(10_000), Some(usage(10, 1))),
+        &[("quality", true), ("tests", true)],
+    );
+    record_sample(
+        stamp.path(),
+        "candidate",
+        1,
+        &succeeded("run-c1", Some(20_000), Some(usage(10, 1))),
+        &[("quality", true), ("tests", true)],
+    );
+
+    let summary = reduce(&evaluation, stamp.path());
+    let report = super::run::report(&summary);
+    assert!(report.contains("## Samples"), "{report}");
+    assert!(
+        report.contains("| baseline | 0 | succeeded | 2/2 | 1.00 | n/a |"),
+        "{report}"
+    );
+    assert!(
+        report.contains("| baseline | 1 | succeeded | 1/2 | 0.50 | n/a |"),
+        "{report}"
+    );
+    assert!(
+        report.contains("has no sample with both quality and time, so its time is unmeasured"),
+        "{report}"
+    );
+    assert!(
+        report.contains("so its median equals its mean"),
+        "{report}"
+    );
+    assert!(!report.contains("Quality | Quality (median) | Score"), "{report}");
+}
+
+#[test]
+fn the_median_of_an_even_measured_population_averages_the_two_middle_values() {
+    let evaluation = judged_document("alpha", 4, json!([{"id": "quality", "weight": 1.0}]));
+    let durations = [10_000_u64, 20_000, 60_000, 100_000];
+    let samples = durations
+        .iter()
+        .enumerate()
+        .map(|(index, duration)| super::run::SampleSummary {
+            arm: "baseline".to_owned(),
+            sample: index as u32,
+            run_id: format!("run-{index}"),
+            source: super::config::ArmSource {
+                branch: None,
+                revision: None,
+            },
+            status: super::run::SampleStatus::Succeeded,
+            reason: None,
+            verdicts: Vec::new(),
+            score: Some(1.0),
+            duration_ms: Some(*duration),
+            usage: None,
+        })
+        .collect::<Vec<_>>();
+
+    let summary = super::run::summarize(&evaluation, "stamp", "prod", samples);
+    let baseline = &summary.arms[0];
+    assert_eq!(baseline.measured, 4);
+    assert_eq!(baseline.duration_ms_mean, Some(47_500.0));
+    assert_eq!(
+        baseline.duration_ms_median,
+        Some(40_000.0),
+        "an even count takes the mean of the two middle values"
+    );
+    assert_eq!(baseline.score, Some(1.0));
+    let report = super::run::report(&summary);
+    assert!(
+        !report.contains("median equals its mean"),
+        "four measured samples are not few: {report}"
+    );
+}
+
+#[test]
+fn the_journal_records_the_time_a_stage_took_and_keeps_the_first_settlement() {
+    use std::time::Duration;
+
+    use super::run::{ResumeJournal, RunStage};
+
+    let claimed = std::time::SystemTime::now();
+    let mut journal = ResumeJournal::new(pin("prod", "abc", 1));
+    journal.claim(stage("arm-0", 0, RunStage::Sample), "run-1", claimed);
+    assert_eq!(
+        journal.elapsed_ms("arm-0", 0),
+        None,
+        "a claimed stage has not settled yet"
+    );
+    journal.settle("arm-0", 0, claimed + Duration::from_secs(5));
+    assert_eq!(journal.elapsed_ms("arm-0", 0), Some(5_000));
+    journal.settle("arm-0", 0, claimed + Duration::from_secs(9));
+    assert_eq!(
+        journal.elapsed_ms("arm-0", 0),
+        Some(5_000),
+        "a later pass cannot move the settlement an earlier one observed"
+    );
+    assert_eq!(
+        journal.elapsed_ms("arm-0", 1),
+        None,
+        "an unclaimed sample has no duration"
+    );
+    journal.claim(
+        stage("arm-0", 0, RunStage::Sample),
+        "run-2",
+        claimed + Duration::from_secs(10),
+    );
+    assert_eq!(
+        journal.elapsed_ms("arm-0", 0),
+        None,
+        "a retried stage is measured again instead of inheriting the retired attempt"
+    );
+    journal.settle("arm-0", 0, claimed + Duration::from_secs(12));
+    assert_eq!(journal.elapsed_ms("arm-0", 0), Some(2_000));
+}

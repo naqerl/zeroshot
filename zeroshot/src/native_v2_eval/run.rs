@@ -31,12 +31,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use openengine_cluster_protocol::TokenUsage;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::config::ArmSource;
-use super::{EvalCriterion, EvalDocument, EvalError};
+use super::{EvalArm, EvalCriterion, EvalDocument, EvalError};
 
 /// File name of the input a sample was submitted with.
 pub(crate) const INPUT_ARTIFACT: &str = "input.json";
@@ -110,6 +111,15 @@ pub struct SampleResult {
     /// Terminal failure reason; absent when the run succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Time from claiming this run to observing its terminal record.
+    ///
+    /// Absent for evidence recorded before a pass measured time, and for a run that vanished
+    /// without a terminal record. An eval therefore reports it as unknown rather than as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Run-wide provider usage the terminal status reported, judge runs excluded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
 }
 
 /// The recorded result of one judge run.
@@ -137,9 +147,23 @@ pub struct SampleSummary {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verdicts: Vec<Verdict>,
+    /// This sample's weighted pass rate; absent when it recorded no verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    /// Time from claiming this sample's run to observing its terminal record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Run-wide provider usage this sample reported, so cost can be priced from it later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
 }
 
-/// Per-arm totals computed from the recorded verdicts.
+/// Per-arm totals computed from the recorded evidence.
+///
+/// The raw counts keep their all-sample meaning, so a reader can always see how much of the arm
+/// they were computed from. `score` and `scoreMedian` describe every sample that recorded a
+/// verdict, while `measured` counts the samples that also recorded time: that smaller population is
+/// the one the time figures describe, and it is never mixed with the scored population.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ArmSummary {
@@ -149,9 +173,21 @@ pub struct ArmSummary {
     pub failed: u32,
     pub verdicts: u32,
     pub passed: u32,
-    /// Weighted pass rate over every declared criterion; absent when no verdict was recorded.
+    /// Mean quality over every sample that recorded a verdict; absent when none did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+    /// Median quality over the same samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_median: Option<f64>,
+    /// Samples that recorded quality and time together.
+    #[serde(default)]
+    pub measured: u32,
+    /// Mean duration in milliseconds over the measured samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms_mean: Option<f64>,
+    /// Median duration in milliseconds over the measured samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms_median: Option<f64>,
 }
 
 /// The aggregate one eval run publishes as `summary.json`.
@@ -163,6 +199,9 @@ pub struct RunSummary {
     pub target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge: Option<String>,
+    /// Arm every efficiency figure is normalized against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
     pub arms: Vec<ArmSummary>,
     pub samples: Vec<SampleSummary>,
     /// Whether the run stopped early, so it covers fewer samples than the eval's `runsPerArm`.
@@ -492,12 +531,27 @@ impl ResumeJournal {
     }
 
     /// Record that the sample's current stage settled.
+    ///
+    /// The first observation wins, so rereading an already settled run in a later pass cannot
+    /// move the moment the measurement ended.
     pub(crate) fn settle(&mut self, arm: &str, sample: u32, at: SystemTime) {
+        let at = millis(at);
         if let Some(entry) = self.entry_mut(arm, sample) {
-            entry.settled_at = Some(millis(at));
+            if entry.settled_at.is_none() {
+                entry.settled_at = Some(at);
+            }
             entry.failed = false;
             entry.retired = None;
         }
+    }
+
+    /// How long the current stage took, from claiming it to observing it settle.
+    ///
+    /// `None` while the journal cannot show both moments, so an unmeasured stage stays unknown
+    /// instead of being reported as an instant run.
+    pub(crate) fn elapsed_ms(&self, arm: &str, sample: u32) -> Option<u64> {
+        let entry = self.entry(arm, sample)?;
+        Some(entry.settled_at?.saturating_sub(entry.submitted_at?))
     }
 
     /// Record that the sample's current stage can never settle because its run vanished.
@@ -638,7 +692,7 @@ pub(crate) fn summary_from_evidence(
                 continue;
             };
             complete &= terminal(document, &evidence);
-            samples.push(sample_summary(&arm.id, sample, evidence));
+            samples.push(sample_summary(document, arm, sample, evidence));
         }
     }
     Ok((samples, complete))
@@ -648,7 +702,12 @@ pub(crate) fn summary_from_evidence(
 ///
 /// This is the one reduction both a live pass and a regenerated aggregate use, so a resumed stamp
 /// reports the same numbers as the pass that recorded it.
-pub(crate) fn sample_summary(arm: &str, sample: u32, evidence: SampleEvidence) -> SampleSummary {
+pub(crate) fn sample_summary(
+    document: &EvalDocument,
+    arm: &EvalArm,
+    sample: u32,
+    evidence: SampleEvidence,
+) -> SampleSummary {
     let SampleEvidence {
         source,
         result,
@@ -671,14 +730,21 @@ pub(crate) fn sample_summary(arm: &str, sample: u32, evidence: SampleEvidence) -
             ));
         }
     }
+    let score = {
+        let recorded = verdicts.iter().collect::<Vec<_>>();
+        weighted_score(&document.scoring.criteria, &recorded)
+    };
     SampleSummary {
-        arm: arm.to_owned(),
+        arm: arm.id.clone(),
         sample,
         run_id: result.run_id,
         source,
         status,
         reason,
         verdicts,
+        score,
+        duration_ms: result.duration_ms,
+        usage: result.usage,
     }
 }
 
@@ -882,6 +948,21 @@ pub(crate) fn summarize(
                 .flat_map(|sample| sample.verdicts.iter())
                 .collect::<Vec<_>>();
             let passed = verdicts.iter().filter(|verdict| verdict.pass).count();
+            // Quality describes every sample that recorded a verdict; time describes the smaller
+            // population that also recorded it, and the two are never mixed.
+            let scored = recorded
+                .iter()
+                .filter_map(|sample| sample.score)
+                .collect::<Vec<_>>();
+            let measured = recorded
+                .iter()
+                .filter(|sample| sample.score.is_some() && sample.duration_ms.is_some())
+                .collect::<Vec<_>>();
+            let durations = measured
+                .iter()
+                .filter_map(|sample| sample.duration_ms)
+                .map(|milliseconds| milliseconds as f64)
+                .collect::<Vec<_>>();
             ArmSummary {
                 id: arm.id.clone(),
                 samples: u32::try_from(recorded.len()).unwrap_or(u32::MAX),
@@ -889,7 +970,11 @@ pub(crate) fn summarize(
                 failed: u32::try_from(recorded.len().saturating_sub(succeeded)).unwrap_or(u32::MAX),
                 verdicts: u32::try_from(verdicts.len()).unwrap_or(u32::MAX),
                 passed: u32::try_from(passed).unwrap_or(u32::MAX),
-                score: weighted_score(&document.scoring.criteria, &verdicts),
+                score: mean(&scored),
+                score_median: median(&scored),
+                measured: u32::try_from(measured.len()).unwrap_or(u32::MAX),
+                duration_ms_mean: mean(&durations),
+                duration_ms_median: median(&durations),
             }
         })
         .collect();
@@ -898,10 +983,31 @@ pub(crate) fn summarize(
         stamp: stamp.to_owned(),
         target: target.to_owned(),
         judge: document.judge.as_ref().map(|judge| judge.template.clone()),
+        baseline: document.scoring.baseline.clone(),
         arms,
         samples,
         interrupted: false,
     }
+}
+
+/// Mean of the recorded values; `None` when nothing was recorded.
+fn mean(values: &[f64]) -> Option<f64> {
+    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+}
+
+/// Median of the recorded values, averaging the two middle values of an even count.
+fn median(values: &[f64]) -> Option<f64> {
+    let mut sorted = values.to_vec();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by(f64::total_cmp);
+    let middle = sorted.len() / 2;
+    Some(if sorted.len() % 2 == 0 {
+        (sorted[middle - 1] + sorted[middle]) / 2.0
+    } else {
+        sorted[middle]
+    })
 }
 
 /// Weighted pass rate over one arm's recorded verdicts, using the eval's declared criteria.
@@ -929,6 +1035,10 @@ pub(crate) fn weighted_score(criteria: &[EvalCriterion], verdicts: &[&Verdict]) 
 }
 
 /// Render the human-readable report for one aggregate.
+///
+/// The raw counts describe every declared sample, so they keep their original meaning. Quality is
+/// reported over the samples that recorded a verdict and time over the measured population, with
+/// one table each and a note for every figure the recorded evidence cannot support.
 pub(crate) fn report(summary: &RunSummary) -> String {
     use std::fmt::Write as _;
 
@@ -940,24 +1050,75 @@ pub(crate) fn report(summary: &RunSummary) -> String {
     if let Some(judge) = &summary.judge {
         let _ = writeln!(report, "- Judge: `{judge}`");
     }
+    if let Some(baseline) = &summary.baseline {
+        let _ = writeln!(report, "- Baseline: `{baseline}`");
+    }
     let _ = writeln!(report);
     let _ = writeln!(
         report,
-        "| Arm | Samples | Succeeded | Failed | Passed | Verdicts | Score |"
+        "| Arm | Samples | Succeeded | Failed | Passed | Verdicts | Quality | Quality (median) |"
     );
-    let _ = writeln!(report, "| --- | --- | --- | --- | --- | --- | --- |");
+    let _ = writeln!(report, "| --- | --- | --- | --- | --- | --- | --- | --- |");
     for arm in &summary.arms {
         let _ = writeln!(
             report,
-            "| {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} |",
             arm.id,
             arm.samples,
             arm.succeeded,
             arm.failed,
             arm.passed,
             arm.verdicts,
-            arm.score
-                .map_or_else(|| "n/a".to_owned(), |score| format!("{:.2}", score))
+            decimal(arm.score),
+            decimal(arm.score_median),
+        );
+    }
+    report.push('\n');
+    let _ = writeln!(report, "## Measured");
+    report.push('\n');
+    let _ = writeln!(
+        report,
+        "| Arm | Scored | Measured | Time (s, mean) | Time (s, median) |"
+    );
+    let _ = writeln!(report, "| --- | --- | --- | --- | --- |");
+    for arm in &summary.arms {
+        let _ = writeln!(
+            report,
+            "| {} | {} | {} | {} | {} |",
+            arm.id,
+            scored_samples(summary, &arm.id),
+            arm.measured,
+            seconds(arm.duration_ms_mean),
+            seconds(arm.duration_ms_median),
+        );
+    }
+    report.push('\n');
+    let _ = writeln!(report, "## Samples");
+    report.push('\n');
+    let _ = writeln!(
+        report,
+        "| Arm | Sample | Status | Passed/Verdicts | Quality | Time (s) |"
+    );
+    let _ = writeln!(report, "| --- | --- | --- | --- | --- | --- |");
+    for sample in &summary.samples {
+        let passed = sample
+            .verdicts
+            .iter()
+            .filter(|verdict| verdict.pass)
+            .count();
+        let _ = writeln!(
+            report,
+            "| {} | {} | {} | {}/{} | {} | {} |",
+            sample.arm,
+            sample.sample,
+            match sample.status {
+                SampleStatus::Succeeded => "succeeded",
+                SampleStatus::Failed => "failed",
+            },
+            passed,
+            sample.verdicts.len(),
+            decimal(sample.score),
+            seconds(sample.duration_ms.map(|milliseconds| milliseconds as f64)),
         );
     }
     report.push('\n');
@@ -1010,7 +1171,77 @@ pub(crate) fn report(summary: &RunSummary) -> String {
             );
         }
     }
+    let notes = notes(summary);
+    if !notes.is_empty() {
+        let _ = writeln!(report);
+        let _ = writeln!(report, "## Notes");
+        report.push('\n');
+        for note in &notes {
+            let _ = writeln!(report, "- {note}");
+        }
+    }
     report
+}
+
+/// How many samples of one arm recorded a verdict.
+fn scored_samples(summary: &RunSummary, arm: &str) -> usize {
+    summary
+        .samples
+        .iter()
+        .filter(|sample| sample.arm == arm && sample.score.is_some())
+        .count()
+}
+
+/// Explain every figure the recorded evidence cannot support, so `n/a` never stands unexplained.
+fn notes(summary: &RunSummary) -> Vec<String> {
+    let mut notes = Vec::new();
+    for arm in &summary.arms {
+        if arm.samples == 0 {
+            notes.push(format!("arm `{}` recorded no sample", arm.id));
+            continue;
+        }
+        let scored = scored_samples(summary, &arm.id);
+        if scored == 0 {
+            notes.push(format!(
+                "arm `{}` recorded no verdict, so its quality is unmeasured",
+                arm.id
+            ));
+        }
+        if arm.measured == 0 {
+            notes.push(format!(
+                "arm `{}` has no sample with both quality and time, so its time is unmeasured",
+                arm.id
+            ));
+            continue;
+        }
+        if (arm.measured as usize) < scored {
+            notes.push(format!(
+                "arm `{}` averages time over {} of its {scored} scored samples",
+                arm.id, arm.measured
+            ));
+        }
+        if arm.measured < 3 {
+            notes.push(format!(
+                "arm `{}` has {} measured sample{}, so its median equals its mean",
+                arm.id,
+                arm.measured,
+                if arm.measured == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    notes
+}
+
+/// A reported ratio, or `n/a` when the evidence could not produce one.
+fn decimal(value: Option<f64>) -> String {
+    value.map_or_else(|| "n/a".to_owned(), |value| format!("{value:.2}"))
+}
+
+/// A reported duration in seconds, or `n/a` when the sample recorded none.
+fn seconds(milliseconds: Option<f64>) -> String {
+    milliseconds.map_or_else(|| "n/a".to_owned(), |milliseconds| {
+        format!("{:.1}", milliseconds / 1000.0)
+    })
 }
 
 /// Keep one table cell on one line.

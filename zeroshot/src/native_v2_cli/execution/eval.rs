@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use openengine_cluster_protocol::{
     HostedRunStatus, HostedRunStatusResult, IdempotencyKey, RunId, RunStatus, RunStatusParams,
-    RunTitle, TerminalResult,
+    RunTitle, TerminalResult, TokenUsage,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -508,12 +508,16 @@ where
                 status: SampleStatus::Failed,
                 output: None,
                 reason: Some(artifacts::VANISHED_REASON.to_owned()),
+                duration_ms: None,
+                usage: None,
             },
             StageSettlement::Settled(settled) => SampleResult {
                 run_id: settled.run_id,
                 status: settled.status,
                 output: settled.output,
                 reason: settled.reason,
+                duration_ms: settled.duration_ms,
+                usage: settled.usage,
             },
         };
         artifacts::write_json(&path, &result).map_err(cli_error)?;
@@ -840,8 +844,11 @@ where
                 }
                 Err(error) => return Err(error),
             };
-            if let Some(settled) = settled_from(&status, run_id) {
+            if let Some(mut settled) = settled_from(&status, run_id) {
                 self.settle_stage(identity)?;
+                // The journal recorded both moments, so the measurement does not depend on the
+                // polling interval this pass happened to observe.
+                settled.duration_ms = self.journal.elapsed_ms(identity.arm, identity.sample);
                 return Ok(Some(settled));
             }
             if Instant::now() >= deadline {
@@ -941,14 +948,17 @@ struct SettledRun {
     status: SampleStatus,
     output: Option<Value>,
     reason: Option<String>,
+    /// Filled in by the journal, which is the record of when the run was claimed and settled.
+    duration_ms: Option<u64>,
+    usage: Option<TokenUsage>,
 }
 
 /// Read a reported run status as a settled sample, if it has settled.
 fn settled_from(status: &HostedRunStatusResult, run_id: &str) -> Option<SettledRun> {
-    let HostedRunStatus::Target(status) = &status.status else {
+    let HostedRunStatus::Target(report) = &status.status else {
         return None;
     };
-    let (status, output, reason) = match status {
+    let (outcome, output, reason) = match report {
         RunStatus::Finished {
             terminal_result: TerminalResult::Succeeded { output },
             ..
@@ -964,11 +974,19 @@ fn settled_from(status: &HostedRunStatusResult, run_id: &str) -> Option<SettledR
         ),
         _ => return None,
     };
+    // Usage is what the run reported for itself; the judge run is separate evidence and never
+    // enters the sample's cost.
+    let usage = match report {
+        RunStatus::Finished { metadata, .. } => metadata.token_usage.clone(),
+        _ => None,
+    };
     Some(SettledRun {
         run_id: run_id.to_owned(),
-        status,
+        status: outcome,
         output,
         reason,
+        duration_ms: None,
+        usage,
     })
 }
 
