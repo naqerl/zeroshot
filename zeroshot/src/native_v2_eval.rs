@@ -29,6 +29,8 @@ use thiserror::Error;
 
 #[path = "native_v2_eval/config.rs"]
 pub(crate) mod config;
+#[path = "native_v2_eval/diff.rs"]
+pub(crate) mod diff;
 #[path = "native_v2_eval/pricing.rs"]
 pub(crate) mod pricing;
 #[path = "native_v2_eval/run.rs"]

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use openengine_cluster_protocol::{
     HostedRunStatus, HostedRunStatusResult, IdempotencyKey, RunId, RunStatus, RunStatusParams,
-    RunTitle, SourceBranchId, TerminalResult, TokenUsage,
+    RunTitle, SourceBranchId, SourceRevisionId, TerminalResult, TokenUsage,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -31,10 +31,12 @@ use crate::native_v2_cli::{
     RunCommand, RunGraph, RunInput, RunRuntime, RunSelection,
 };
 use crate::native_v2_eval::config;
+use crate::native_v2_eval::diff;
 use crate::native_v2_eval::run as artifacts;
 use crate::native_v2_eval::run::{
-    INPUT_ARTIFACT, JUDGE_DIRECTORY, JUDGE_INPUT_ARTIFACT, JUDGE_RESULT_ARTIFACT, JudgeResult,
-    RESULT_ARTIFACT, ResumeJournal, RunStage, SOURCE_ARTIFACT, SampleResult, SampleStatus,
+    Delivery, DiffRecord, INPUT_ARTIFACT, JUDGE_DIFF_ARTIFACT, JUDGE_DIRECTORY,
+    JUDGE_INPUT_ARTIFACT, JUDGE_RESULT_ARTIFACT, JudgeResult, RESULT_ARTIFACT, ResumeJournal,
+    RunStage, SOURCE_ARTIFACT, SampleResult, SampleStatus,
 };
 use crate::native_v2_eval::{EvalArm, EvalDocument, EvalStore};
 
@@ -614,6 +616,7 @@ where
         // the replacement run would either judge the wrong patch or make the refreshed input look
         // like conflicting evidence.
         let paths = [
+            directory.join(JUDGE_DIFF_ARTIFACT),
             directory.join(JUDGE_INPUT_ARTIFACT),
             directory.join(JUDGE_RESULT_ARTIFACT),
         ];
@@ -691,13 +694,59 @@ where
             // An earlier retry retired the judge but stopped before admitting its replacement.
             retry = true;
         }
+        let base = task
+            .source
+            .revision
+            .as_ref()
+            .map(|revision| revision.as_str().to_owned())
+            .ok_or_else(|| {
+                cli_error(crate::native_v2_eval::EvalError::Invalid(format!(
+                    "eval {:?} sample {index} of arm {:?} was not pinned to a revision before it \
+                     was judged",
+                    self.document.slug, arm.id
+                )))
+            })?;
+        let receipt = Delivery::recorded(output).unwrap_or_default();
+        let (patch, delivery) = match diff::delivered_diff(self.workspace, &base, output).await {
+            Ok(sample) => {
+                let patch = sample.patch;
+                (
+                    patch,
+                    Delivery {
+                        base_revision: Some(sample.base),
+                        tip_revision: Some(sample.tip),
+                        merged_revisions: sample.merged,
+                        ..receipt
+                    },
+                )
+            }
+            Err(problem) => {
+                let placeholder = problem.placeholder();
+                (
+                    placeholder.clone(),
+                    Delivery {
+                        base_revision: Some(problem.base),
+                        tip_revision: problem.tip,
+                        merged_revisions: problem.merged,
+                        problem: Some(placeholder),
+                        ..receipt
+                    },
+                )
+            }
+        };
         let judge_input = judge_directory.join(JUDGE_INPUT_ARTIFACT);
+        // The input owns the patch's truncation, so the recorded diff names the exact bytes the
+        // judge reads instead of a longer change that was never handed to it.
+        let input = artifacts::judge_input(self.document, &patch).map_err(cli_error)?;
         artifacts::write_json_checked(
-            &judge_input,
-            &artifacts::judge_input(self.document, &artifacts::sample_patch(output))
-                .map_err(cli_error)?,
+            &judge_directory.join(JUDGE_DIFF_ARTIFACT),
+            &DiffRecord {
+                delivery: delivery.clone(),
+                patch: input.patch.clone(),
+            },
         )
         .map_err(cli_error)?;
+        artifacts::write_json_checked(&judge_input, &input).map_err(cli_error)?;
         artifacts::write_json_checked(&judge_directory.join(GRAPH_ARTIFACT), &judge_graph)
             .map_err(cli_error)?;
         artifacts::write_json_checked(&judge_directory.join(RUNTIME_ARTIFACT), &judge_runtime)
@@ -709,11 +758,26 @@ where
             sample: index,
             stage: RunStage::Judge,
         };
+        // The judge inspects the checkout the diff ends at, so it is submitted at the diff tip.
+        // A sample whose diff has no resolved tip keeps the arm's pinned source.
+        let judge_source = match &delivery.tip_revision {
+            Some(tip) => config::ArmSource {
+                branch: task.source.branch.clone(),
+                revision: Some(SourceRevisionId::new(tip.clone()).map_err(|_| {
+                    cli_error(crate::native_v2_eval::EvalError::Invalid(format!(
+                        "eval {:?} sample {index} of arm {:?} derived an unusable diff tip {tip:?}",
+                        self.document.slug, arm.id
+                    )))
+                })?),
+                target_branch: task.source.target_branch.clone(),
+            },
+            None => task.source.clone(),
+        };
         let submission = StageSubmission {
             plan: SampleRun {
                 directory: &judge_directory,
                 input: &judge_input,
-                source: task.source,
+                source: &judge_source,
             },
             title: judge_title(self.document, index)?,
             adopt: !retry,
