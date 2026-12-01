@@ -174,7 +174,7 @@ impl OpenCodeAdapter {
             initial.clone(),
             self.redactions(&invocation.environment),
         );
-        let mut response = AgentResponseState::new(initial);
+        let mut response = AgentResponseState::new_for(invocation, initial);
         loop {
             let prompt = match &self.active_memory {
                 Some(hooks) => {

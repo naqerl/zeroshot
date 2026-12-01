@@ -127,8 +127,25 @@ pub(super) fn accepted_review_history(delivery: TemplateDelivery) -> Vec<Durable
     ]
 }
 
+pub(super) fn review_scope() -> serde_json::Value {
+    json!({
+        "baseRepository":"acme/project",
+        "baseBranch":"main",
+        "baseRevision":"a".repeat(40),
+        "headRepository":"acme/project",
+        "headBranch":"zeroshot/v2-test",
+        "headRevision":"b".repeat(40)
+    })
+}
+
 pub(super) fn default_review_input() -> serde_json::Value {
-    json!({"task":"repair checkout","deliveryFeedback":"","reviewResponses":[],"reviewContext":REVIEW_CONTEXT})
+    json!({
+        "task":"repair checkout",
+        "deliveryFeedback":"",
+        "reviewResponses":[],
+        "reviewContext":REVIEW_CONTEXT,
+        "reviewScope":review_scope()
+    })
 }
 
 pub(super) fn change_manifest() -> serde_json::Value {
@@ -244,6 +261,48 @@ pub(super) fn settled_review_execution_with_output(
                 FieldName::new(VERDICT_FIELD).assert_value(),
                 EnumLabel::new(verdict).assert_value(),
             )]),
+            diagnostic: json!({DIAGNOSTIC_MESSAGE_FIELD:diagnostic}),
+            artifacts: Vec::new(),
+        },
+    )
+}
+
+pub(super) fn settled_truncated_review(
+    spec: SettledExecutionSpec<'_>,
+    diagnostic: &str,
+    output: serde_json::Value,
+) -> DurableExecution {
+    settled_truncated_review_with_verdict(spec, REJECTED_LABEL, diagnostic, output)
+}
+
+pub(super) fn settled_truncated_accepted_review(
+    spec: SettledExecutionSpec<'_>,
+    diagnostic: &str,
+    output: serde_json::Value,
+) -> DurableExecution {
+    settled_truncated_review_with_verdict(spec, ACCEPTED_LABEL, diagnostic, output)
+}
+
+fn settled_truncated_review_with_verdict(
+    spec: SettledExecutionSpec<'_>,
+    verdict: &str,
+    diagnostic: &str,
+    output: serde_json::Value,
+) -> DurableExecution {
+    settled_execution(
+        spec,
+        WorkerOutcome::Verifier {
+            output,
+            signals: BTreeMap::from([
+                (
+                    FieldName::new(VERDICT_FIELD).assert_value(),
+                    EnumLabel::new(verdict).assert_value(),
+                ),
+                (
+                    FieldName::new("truncated").assert_value(),
+                    EnumLabel::new("true").assert_value(),
+                ),
+            ]),
             diagnostic: json!({DIAGNOSTIC_MESSAGE_FIELD:diagnostic}),
             artifacts: Vec::new(),
         },

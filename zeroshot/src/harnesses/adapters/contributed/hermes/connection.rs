@@ -425,7 +425,7 @@ async fn send(process: &ProviderProcess, value: &Value) -> Result<(), NodeRunner
 fn response_state(invocation: &DriverInvocation) -> Result<AgentResponseState, NodeRunnerError> {
     invocation
         .agent_prompt_with_schema(ProviderSchemaDialect::Standard)
-        .map(AgentResponseState::new)
+        .map(|prompt| AgentResponseState::new_for(invocation, prompt))
         .map_err(|_| failure("Hermes prompt could not be serialized"))
 }
 
