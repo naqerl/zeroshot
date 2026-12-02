@@ -131,6 +131,10 @@ fn origin_commit(
     commit
 }
 
+/// The exact arm head the tests that never deliver a sample pin, because an eval never resolves a
+/// branch locally.
+const PIN_HEAD: &str = "1111111111111111111111111111111111111111";
+
 fn fixture_workspace() -> (TempDir, String) {
     let workspace = TempDir::new().assert_value();
     git(
@@ -170,15 +174,6 @@ fn fixture_workspace() -> (TempDir, String) {
     git(workspace.path(), &["branch", "candidate"]);
     let candidate = git(workspace.path(), &["rev-parse", "candidate^{commit}"]);
     (workspace, candidate.trim().to_owned())
-}
-
-/// The branches the fixture's bare origin holds, as `refs/heads/...` names.
-fn origin_branches(workspace: &Path) -> Vec<String> {
-    git(workspace, &["ls-remote", "--heads", "origin"])
-        .lines()
-        .filter_map(|line| line.split_whitespace().nth(1))
-        .map(str::to_owned)
-        .collect()
 }
 
 fn agent_arm_runtime() -> RuntimePlan {
@@ -268,6 +263,7 @@ async fn execute(
     command: NativeV2CliCommand,
     backend: &FakeBackend,
 ) -> (Result<CliOutcome, NativeV2CliError>, String) {
+    crate::native_v2_eval::run::use_test_catalog();
     let mut output = Vec::new();
     let outcome = execute_native_v2_cli(command, backend, &mut NeverDetach, &mut output).await;
     (outcome, String::from_utf8(output).assert_value())
@@ -278,9 +274,11 @@ async fn eval_run_submits_every_sample_to_the_target_the_flag_names() {
     let (workspace, candidate) = fixture_workspace();
     let root = store(
         workspace.path(),
-        &document("alpha", "candidate", Some("prod"), false),
+        &document("alpha", &candidate, Some("prod"), false),
     );
-    let backend = FakeBackend::with_run_outputs(vec![json!({"patch":"diff --git a/x b/x"})]);
+    let backend = FakeBackend::with_run_outputs(vec![
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+    ]);
 
     let (outcome, output) = execute(run_command(&root, Some("staging")), &backend).await;
     assert_eq!(outcome.assert_value(), CliOutcome::Completed);
@@ -313,11 +311,6 @@ async fn eval_run_submits_every_sample_to_the_target_the_flag_names() {
         call,
         Call::Status { target: Some(target), .. } if target == "staging"
     )));
-    assert_eq!(
-        origin_branches(workspace.path()),
-        [format!("refs/heads/{branch}")],
-        "the sample's branch exists on origin before the sample is submitted"
-    );
 
     let recorded: crate::native_v2_eval::config::ArmSource = serde_json::from_slice(
         &std::fs::read(
@@ -344,58 +337,21 @@ async fn eval_run_submits_every_sample_to_the_target_the_flag_names() {
 }
 
 #[tokio::test]
-async fn eval_run_refuses_a_sample_it_cannot_give_a_branch_of_its_own() {
-    let (workspace, _) = fixture_workspace();
-    let root = store(
-        workspace.path(),
-        &document("alpha", "candidate", Some("prod"), false),
-    );
-    // A sample whose branch cannot be created has nowhere to deliver, so the pass stops instead of
-    // submitting work that would integrate whatever the branch happens to hold.
-    let missing = workspace.path().join("no-such-origin.git");
-    git(
-        workspace.path(),
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            missing.to_str().assert_value(),
-        ],
-    );
-    let backend = FakeBackend::with_run_outputs(vec![json!({"patch":"diff --git a/x b/x"})]);
-
-    let (outcome, _) = execute(run_command(&root, Some("prod")), &backend).await;
-    let Err(error) = outcome else {
-        panic!("a sample with no branch to deliver to is refused");
-    };
-    let message = format!("{error:?}");
-    assert!(
-        message.contains("cannot read origin for sample target branch"),
-        "{message}"
-    );
-    assert!(message.contains("eval/alpha/arm/0-"), "{message}");
-    assert!(
-        !backend
-            .calls()
-            .iter()
-            .any(|call| matches!(call, Call::Submit { .. })),
-        "the sample is never submitted without a branch of its own"
-    );
-}
-
-#[tokio::test]
 async fn eval_run_delivers_every_sample_of_every_arm_onto_a_branch_of_its_own() {
     let (workspace, candidate) = fixture_workspace();
-    let arms = [("baseline", "candidate"), ("candidate", "candidate")];
+    let arms = [
+        ("baseline", candidate.as_str()),
+        ("candidate", candidate.as_str()),
+    ];
     let root = store(
         workspace.path(),
         &document_with("alpha", &arms, 2, Some("prod")),
     );
     let backend = FakeBackend::with_run_outputs(vec![
-        json!({"patch":"baseline 0"}),
-        json!({"patch":"baseline 1"}),
-        json!({"patch":"candidate 0"}),
-        json!({"patch":"candidate 1"}),
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
     ]);
 
     let (outcome, summary) = execute_summary(run_command(&root, Some("prod")), &backend).await;
@@ -421,16 +377,6 @@ async fn eval_run_delivers_every_sample_of_every_arm_onto_a_branch_of_its_own() 
         })
         .collect::<Vec<_>>();
     assert_eq!(revisions, vec![candidate; 4]);
-    let mut expected_refs = expected
-        .iter()
-        .map(|branch| format!("refs/heads/{branch}"))
-        .collect::<Vec<_>>();
-    expected_refs.sort();
-    assert_eq!(
-        origin_branches(workspace.path()),
-        expected_refs,
-        "the pass created one branch per sample on origin, and nothing else"
-    );
 
     let recorded: Value =
         serde_json::from_slice(&std::fs::read(root.join("runs/alpha/summary.json")).assert_value())
@@ -451,91 +397,16 @@ async fn eval_run_delivers_every_sample_of_every_arm_onto_a_branch_of_its_own() 
     );
 }
 
-/// A pass prepares every branch it may still submit before it submits anything, so a branch that
-/// cannot be prepared costs no run. Both branches exist after a pass that measured nothing, and a
-/// resumed pass refuses the broken one before it resubmits the sample that could have run.
-#[tokio::test]
-async fn eval_run_prepares_every_pending_branch_before_it_submits_anything() {
-    let (workspace, _) = fixture_workspace();
-    let root = store(
-        workspace.path(),
-        &document_with("alpha", &[("arm", "candidate")], 2, Some("prod")),
-    );
-    let backend = FakeBackend::default();
-    let (outcome, interrupted) = execute_until_detached(
-        run_command_with(&root, Some("prod"), StampFlags::default()),
-        &backend,
-    )
-    .await;
-    assert_eq!(outcome.assert_value(), CliOutcome::Detached);
-    let stamp = interrupted["stamp"].as_str().assert_value().to_owned();
-    let first = format!("refs/heads/eval/alpha/arm/0-{stamp}");
-    let refused_ref = format!("refs/heads/eval/alpha/arm/1-{stamp}");
-    assert_eq!(
-        origin_branches(workspace.path()),
-        [first.clone(), refused_ref.clone()],
-        "the pass creates a branch for every pending sample before it submits the first one"
-    );
-
-    // The second sample's branch now holds a revision of its own, so preparing it has to refuse.
-    let tree = git(workspace.path(), &["rev-parse", "HEAD^{tree}"]);
-    let foreign = git(
-        workspace.path(),
-        &[
-            "commit-tree",
-            tree.trim(),
-            "-p",
-            "HEAD",
-            "-m",
-            "another sample's delivery",
-        ],
-    );
-    git(
-        workspace.path(),
-        &[
-            "push",
-            "--quiet",
-            "origin",
-            &format!("{}:{refused_ref}", foreign.trim()),
-        ],
-    );
-
-    let backend = FakeBackend::with_run_outputs(vec![json!({"patch":"never submitted"})]);
-    let (outcome, _) = execute(
-        run_command_with(&root, Some("prod"), StampFlags::default()),
-        &backend,
-    )
-    .await;
-    let Err(error) = outcome else {
-        panic!("a sample branch that holds another revision is refused");
-    };
-    let message = format!("{error:?}");
-    let refused = refused_ref.trim_start_matches("refs/heads/");
-    assert!(message.contains(refused), "{message}");
-    assert!(message.contains("already points at"), "{message}");
-    assert!(
-        message.contains(&format!("git push origin --delete {refused}")),
-        "the refusal names the command that clears the branch: {message}"
-    );
-    assert!(
-        submitted_branches(&backend).is_empty(),
-        "no sample is submitted when a later sample's branch cannot be prepared"
-    );
-    assert_eq!(
-        origin_branches(workspace.path()),
-        [first, refused_ref],
-        "the pass created no branch and moved none while it refused"
-    );
-}
-
 #[tokio::test]
 async fn eval_run_falls_back_to_the_document_target_and_refuses_to_run_without_one() {
     let (workspace, _) = fixture_workspace();
     let root = store(
         workspace.path(),
-        &document("alpha", "candidate", Some("prod"), false),
+        &document("alpha", PIN_HEAD, Some("prod"), false),
     );
-    let backend = FakeBackend::with_run_outputs(vec![json!({"patch":"diff --git a/x b/x"})]);
+    let backend = FakeBackend::with_run_outputs(vec![
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+    ]);
     let (outcome, output) = execute(run_command(&root, None), &backend).await;
     assert_eq!(outcome.assert_value(), CliOutcome::Completed);
     assert_eq!(
@@ -544,10 +415,7 @@ async fn eval_run_falls_back_to_the_document_target_and_refuses_to_run_without_o
     );
 
     let (workspace, _) = fixture_workspace();
-    let root = store(
-        workspace.path(),
-        &document("alpha", "candidate", None, false),
-    );
+    let root = store(workspace.path(), &document("alpha", PIN_HEAD, None, false));
     let backend = FakeBackend::default();
     let (outcome, _) = execute(run_command(&root, None), &backend).await;
     assert!(
@@ -569,10 +437,12 @@ async fn eval_run_fails_a_judge_that_records_no_verdicts() {
     let (workspace, _) = fixture_workspace();
     let root = store(
         workspace.path(),
-        &document("alpha", "candidate", Some("prod"), true),
+        &document("alpha", PIN_HEAD, Some("prod"), true),
     );
     let backend = FakeBackend::with_run_outputs(vec![
-        json!({"patch":"diff --git a/x b/x"}),
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+        json!({"verdicts":[]}),
+        json!({"verdicts":[]}),
         json!({"verdicts":[]}),
     ]);
 
@@ -583,7 +453,8 @@ async fn eval_run_fails_a_judge_that_records_no_verdicts() {
     assert!(
         summary["samples"][0]["reason"]
             .as_str()
-            .is_some_and(|reason| reason.contains("it recorded no verdicts")),
+            .is_some_and(|reason| reason.contains("it recorded no verdicts")
+                && reason.contains("after 3 judge attempts")),
         "{}",
         summary["samples"][0]["reason"]
     );
@@ -593,8 +464,18 @@ async fn eval_run_fails_a_judge_that_records_no_verdicts() {
             .iter()
             .filter(|call| matches!(call, Call::Submit { .. }))
             .count(),
-        2,
-        "the sample and its judge are submitted to the same target"
+        4,
+        "the sample is submitted once and its judge is retried on the same target"
+    );
+    let stamp = stamp_root(&root, &summary["stamp"]);
+    let judged: Value = serde_json::from_slice(
+        &std::fs::read(stamp.join("arm-0/judge/result.json")).assert_value(),
+    )
+    .assert_value();
+    assert_eq!(
+        judged["attempts"].as_array().assert_value().len(),
+        3,
+        "each judge attempt is recorded: {judged}"
     );
 }
 
@@ -602,7 +483,7 @@ async fn eval_run_fails_a_judge_that_records_no_verdicts() {
 async fn eval_run_judges_the_change_a_sample_delivered_instead_of_its_receipt() {
     let (workspace, candidate) = fixture_workspace();
     // The delivery's commits exist only in origin: the sample's own commit, the target work it
-    // integrated, and the merge whose receipt names it. The eval has to fetch that head.
+    // integrated, and the merge whose receipt names it. The eval names that range; it never fetches.
     let sample = origin_commit(
         workspace.path(),
         &[&candidate],
@@ -654,49 +535,76 @@ async fn eval_run_judges_the_change_a_sample_delivered_instead_of_its_receipt() 
         .collect::<Vec<_>>();
     assert_eq!(
         revisions,
-        vec![candidate.clone(), sample.clone()],
-        "the judge is submitted at the reduced diff tip, not at the merge the receipt names"
+        vec![candidate.clone(), delivered.clone()],
+        "the judge is submitted at the delivered head, which is the change it reads"
     );
 
     let stamp = stamp_root(&root, &summary["stamp"]);
     let judge_input: Value =
         serde_json::from_slice(&std::fs::read(stamp.join("arm-0/judge/input.json")).assert_value())
             .assert_value();
-    let patch = judge_input["patch"].as_str().assert_value();
+    assert_eq!(
+        judge_input["baseRevision"], candidate,
+        "the judge is told the range the sample's change spans"
+    );
+    assert_eq!(judge_input["tipRevision"], delivered);
     assert!(
-        patch.starts_with("diff --git "),
-        "the judge is given a unified diff"
+        judge_input.get("patch").is_none(),
+        "no copy of the change is passed to the judge: {judge_input}"
     );
     assert!(
-        patch.contains("sample.txt"),
-        "the judge reads the sample's own change"
+        !stamp.join("arm-0/judge/diff.json").exists(),
+        "the eval records no diff of its own"
     );
-    assert!(
-        !patch.contains("target.txt"),
-        "the target work the delivery integrated is not this sample's change"
-    );
-
-    let diff: Value =
-        serde_json::from_slice(&std::fs::read(stamp.join("arm-0/judge/diff.json")).assert_value())
-            .assert_value();
-    assert_eq!(diff["delivery"]["baseRevision"], candidate);
-    assert_eq!(diff["delivery"]["tipRevision"], sample);
-    assert_eq!(diff["delivery"]["mergedRevisions"], json!([target]));
     let delivery = &summary["samples"][0]["delivery"];
     assert_eq!(delivery["headRevision"], delivered);
     assert_eq!(delivery["pullRequestId"], "7");
     assert_eq!(delivery["baseRevision"], candidate);
-    assert_eq!(delivery["tipRevision"], sample);
-    assert_eq!(delivery["mergedRevisions"], json!([target]));
-    assert!(
-        delivery.get("problem").is_none(),
-        "a readable change records no placeholder"
-    );
+    assert_eq!(delivery["tipRevision"], delivered);
     let report = std::fs::read_to_string(stamp.join("report.md")).assert_value();
     assert!(
         report.contains("## Deliveries"),
         "the report names what each sample delivered"
     );
+}
+
+#[tokio::test]
+async fn eval_run_retries_a_judge_whose_answer_cannot_be_read() {
+    let (workspace, _candidate) = fixture_workspace();
+    let delivered = "d".repeat(40);
+    let root = store(
+        workspace.path(),
+        &document("alpha", PIN_HEAD, Some("prod"), true),
+    );
+    let backend = FakeBackend::with_run_outputs(vec![
+        json!({"headRevision": delivered}),
+        json!({"answer": "unreadable"}),
+        json!({"verdicts":[{"id":"quality","pass":true,"reason":"sample.txt adds the delivered line"}]}),
+    ]);
+
+    let (outcome, summary) = execute_summary(run_command(&root, Some("prod")), &backend).await;
+    assert_eq!(outcome.assert_value(), CliOutcome::Completed);
+    assert_eq!(
+        backend
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, Call::Submit { .. }))
+            .count(),
+        3,
+        "the sample is submitted once and its unreadable judge answer is asked for again"
+    );
+    assert_eq!(summary["samples"][0]["status"], "succeeded");
+    let stamp = stamp_root(&root, &summary["stamp"]);
+    let judged: Value = serde_json::from_slice(
+        &std::fs::read(stamp.join("arm-0/judge/result.json")).assert_value(),
+    )
+    .assert_value();
+    assert_eq!(
+        judged["attempts"].as_array().assert_value().len(),
+        2,
+        "the unusable answer is recorded as an attempt: {judged}"
+    );
+    assert_eq!(judged["verdicts"][0]["id"], "quality");
 }
 
 #[tokio::test]
@@ -713,28 +621,29 @@ async fn eval_run_judges_a_sample_that_delivered_nothing_with_no_evidence() {
 
     let (outcome, summary) = execute_summary(run_command(&root, Some("prod")), &backend).await;
     assert_eq!(outcome.assert_value(), CliOutcome::Completed);
-    let stamp = stamp_root(&root, &summary["stamp"]);
-    let judge_input: Value =
-        serde_json::from_slice(&std::fs::read(stamp.join("arm-0/judge/input.json")).assert_value())
-            .assert_value();
-    let patch = judge_input["patch"].as_str().assert_value();
-    assert!(
-        patch.starts_with("no evidence: "),
-        "a sample with no change is still judged, on a named placeholder: {patch}"
+    assert_eq!(
+        backend
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, Call::Submit { .. }))
+            .count(),
+        1,
+        "a sample with no delivered head is never sent to a judge that has nothing to read"
     );
+    assert_eq!(summary["samples"][0]["status"], "failed");
+    let reason = summary["samples"][0]["reason"].as_str().assert_value();
     assert!(
-        patch.contains("names no delivered head revision"),
-        "{patch}"
+        reason.contains("no evidence: ") && reason.contains("no delivered head revision"),
+        "{reason}"
     );
     let delivery = &summary["samples"][0]["delivery"];
-    assert_eq!(delivery["baseRevision"], candidate);
     assert_eq!(
-        delivery["problem"], patch,
-        "the aggregate names the same placeholder the judge read"
+        delivery["baseRevision"], candidate,
+        "the sample records the revision it was pinned to even with no head"
     );
     assert!(
         delivery.get("tipRevision").is_none(),
-        "no head revision could end the diff"
+        "no head revision could end the range this sample's judge would read"
     );
 }
 
@@ -848,7 +757,7 @@ fn stamp_root(root: &Path, stamp: &Value) -> std::path::PathBuf {
 #[tokio::test]
 async fn eval_run_resumes_the_stamp_it_journaled_instead_of_resubmitting() {
     let (workspace, _) = fixture_workspace();
-    let mut document = document("alpha", "candidate", Some("prod"), false);
+    let mut document = document("alpha", PIN_HEAD, Some("prod"), false);
     document.runs_per_arm = 2;
     let root = store(workspace.path(), &document);
 
@@ -901,8 +810,10 @@ async fn eval_run_resumes_the_stamp_it_journaled_instead_of_resubmitting() {
     );
     let submitted_input = std::fs::read(sample.join("input.json")).assert_value();
 
-    let backend =
-        FakeBackend::with_run_outputs(vec![json!({"patch":"first"}), json!({"patch":"second"})]);
+    let backend = FakeBackend::with_run_outputs(vec![
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+    ]);
     let (outcome, summary) = execute_summary(
         run_command_with(&root, Some("prod"), StampFlags::default()),
         &backend,
@@ -948,7 +859,7 @@ async fn eval_run_fails_a_sample_whose_recorded_run_vanished() {
         let (workspace, _) = fixture_workspace();
         let root = store(
             workspace.path(),
-            &document("alpha", "candidate", Some("prod"), false),
+            &document("alpha", PIN_HEAD, Some("prod"), false),
         );
         let backend = FakeBackend::default();
         let (outcome, interrupted) = execute_until_detached(
@@ -1003,7 +914,7 @@ async fn eval_run_retries_a_retired_failure_only_with_retry_failed() {
     let (workspace, _) = fixture_workspace();
     let root = store(
         workspace.path(),
-        &document("alpha", "candidate", Some("prod"), false),
+        &document("alpha", PIN_HEAD, Some("prod"), false),
     );
     let backend = FakeBackend::default();
     let (outcome, interrupted) = execute_until_detached(
@@ -1024,7 +935,9 @@ async fn eval_run_retries_a_retired_failure_only_with_retry_failed() {
     assert_eq!(outcome.assert_value(), CliOutcome::Completed);
     assert_eq!(failed["samples"][0]["status"], "failed");
 
-    let backend = FakeBackend::with_run_outputs(vec![json!({"patch":"retried"})]);
+    let backend = FakeBackend::with_run_outputs(vec![
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+    ]);
     let (outcome, summary) = execute_summary(
         run_command_with(
             &root,
@@ -1060,11 +973,6 @@ async fn eval_run_retries_a_retired_failure_only_with_retry_failed() {
         [format!("eval/alpha/arm/0-{stamp}")],
         "the retried sample is measured on the branch its earlier pass prepared"
     );
-    assert_eq!(
-        origin_branches(workspace.path()),
-        [format!("refs/heads/eval/alpha/arm/0-{stamp}")],
-        "the resumed pass reuses that branch instead of creating another one"
-    );
 
     let directory = root.join("runs/alpha").join(&stamp).join("arm-0");
     let retired = directory.join("result.failed-1.json");
@@ -1092,7 +1000,7 @@ async fn eval_run_resumes_a_retry_that_retired_evidence_before_claiming_its_repl
     let (workspace, _) = fixture_workspace();
     let root = store(
         workspace.path(),
-        &document("alpha", "candidate", Some("prod"), false),
+        &document("alpha", PIN_HEAD, Some("prod"), false),
     );
     let first = FakeBackend::default();
     let (outcome, interrupted) = execute_until_detached(
@@ -1147,7 +1055,9 @@ async fn eval_run_resumes_a_retry_that_retired_evidence_before_claiming_its_repl
         "the journal records the retirement before the replacement exists"
     );
 
-    let retry = FakeBackend::with_run_outputs(vec![json!({"patch":"retried"})]);
+    let retry = FakeBackend::with_run_outputs(vec![
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+    ]);
     let (outcome, summary) = execute_summary(
         run_command_with(
             &root,
@@ -1174,9 +1084,11 @@ async fn eval_run_resumes_a_retry_that_retired_evidence_before_claiming_its_repl
 #[tokio::test]
 async fn eval_run_refuses_a_stamp_whose_pin_no_longer_matches() {
     let (workspace, _) = fixture_workspace();
-    let document = document("alpha", "candidate", Some("prod"), false);
+    let document = document("alpha", PIN_HEAD, Some("prod"), false);
     let root = store(workspace.path(), &document);
-    let backend = FakeBackend::with_run_outputs(vec![json!({"patch":"diff --git a/x b/x"})]);
+    let backend = FakeBackend::with_run_outputs(vec![
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+    ]);
     let (outcome, summary) = execute_summary(run_command(&root, Some("prod")), &backend).await;
     assert_eq!(outcome.assert_value(), CliOutcome::Completed);
     let stamp = summary["stamp"].as_str().assert_value().to_owned();
@@ -1238,14 +1150,18 @@ async fn eval_run_restart_starts_a_new_stamp_without_touching_the_old_one() {
     let (workspace, _) = fixture_workspace();
     let root = store(
         workspace.path(),
-        &document("alpha", "candidate", Some("prod"), false),
+        &document("alpha", PIN_HEAD, Some("prod"), false),
     );
-    let backend = FakeBackend::with_run_outputs(vec![json!({"patch":"diff --git a/x b/x"})]);
+    let backend = FakeBackend::with_run_outputs(vec![
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+    ]);
     let (outcome, first) = execute_summary(run_command(&root, Some("prod")), &backend).await;
     assert_eq!(outcome.assert_value(), CliOutcome::Completed);
     let first_stamp = first["stamp"].as_str().assert_value().to_owned();
 
-    let backend = FakeBackend::with_run_outputs(vec![json!({"patch":"diff --git a/y b/y"})]);
+    let backend = FakeBackend::with_run_outputs(vec![
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+    ]);
     let (outcome, second) = execute_summary(
         run_command_with(
             &root,
@@ -1274,7 +1190,7 @@ async fn eval_run_starts_a_new_stamp_beside_a_legacy_one_without_a_resume_record
     let (workspace, candidate) = fixture_workspace();
     let root = store(
         workspace.path(),
-        &document("alpha", "candidate", Some("prod"), false),
+        &document("alpha", PIN_HEAD, Some("prod"), false),
     );
     // A stamp an older build left behind: settled evidence, but no `resume.json` saying what was
     // measured, so nothing here may be continued or rewritten.
@@ -1291,14 +1207,16 @@ async fn eval_run_starts_a_new_stamp_beside_a_legacy_one_without_a_resume_record
         serde_json::to_vec(&json!({
             "runId":"run-legacy",
             "status":"succeeded",
-            "output":{"patch":"legacy"}
+            "output":{"legacy":true}
         }))
         .assert_value(),
     )
     .assert_value();
     let legacy_result = std::fs::read(arm.join("result.json")).assert_value();
 
-    let backend = FakeBackend::with_run_outputs(vec![json!({"patch":"fresh"})]);
+    let backend = FakeBackend::with_run_outputs(vec![
+        json!({"headRevision":"2222222222222222222222222222222222222222"}),
+    ]);
     let (outcome, summary) = execute_summary(run_command(&root, Some("prod")), &backend).await;
     assert_eq!(outcome.assert_value(), CliOutcome::Completed);
     let stamp = summary["stamp"].as_str().assert_value();
@@ -1339,7 +1257,7 @@ async fn eval_run_refuses_a_stamp_name_that_is_not_one_directory() {
     let (workspace, _) = fixture_workspace();
     let root = store(
         workspace.path(),
-        &document("alpha", "candidate", Some("prod"), false),
+        &document("alpha", PIN_HEAD, Some("prod"), false),
     );
     let backend = FakeBackend::default();
     let error = execute_summary(
@@ -1372,7 +1290,7 @@ async fn eval_run_refuses_retry_failed_without_a_resumed_stamp() {
     let (workspace, _) = fixture_workspace();
     let root = store(
         workspace.path(),
-        &document("alpha", "candidate", Some("prod"), false),
+        &document("alpha", PIN_HEAD, Some("prod"), false),
     );
     let backend = FakeBackend::default();
     let error = execute_summary(

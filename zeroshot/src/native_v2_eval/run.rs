@@ -7,12 +7,11 @@
 //! runs/<slug>/<stamp>/<arm>-<sample>/input.json
 //! runs/<slug>/<stamp>/<arm>-<sample>/source.json
 //! runs/<slug>/<stamp>/<arm>-<sample>/result.json
-//! runs/<slug>/<stamp>/<arm>-<sample>/judge/diff.json
 //! runs/<slug>/<stamp>/<arm>-<sample>/judge/input.json
 //! runs/<slug>/<stamp>/<arm>-<sample>/judge/result.json
 //! runs/<slug>/<stamp>/graph.json
 //! runs/<slug>/<stamp>/runtime.json
-//! runs/<slug>/<stamp>/pricing.json
+//! runs/<slug>/<stamp>/prices.json
 //! runs/<slug>/<stamp>/report.md
 //! runs/<slug>/summary.json
 //! ```
@@ -50,9 +49,7 @@ pub(crate) const SOURCE_ARTIFACT: &str = "source.json";
 pub(crate) const RESULT_ARTIFACT: &str = "result.json";
 /// Directory holding the judge's own input and result.
 pub(crate) const JUDGE_DIRECTORY: &str = "judge";
-/// File name of the delivery evidence and the patch derived from it.
-pub(crate) const JUDGE_DIFF_ARTIFACT: &str = "diff.json";
-/// File name of the patch and traits handed to the judge.
+/// File name of the repository range and traits handed to the judge.
 pub(crate) const JUDGE_INPUT_ARTIFACT: &str = "input.json";
 /// File name of the judge's verdicts.
 pub(crate) const JUDGE_RESULT_ARTIFACT: &str = "result.json";
@@ -65,17 +62,26 @@ pub(crate) const REPORT_ARTIFACT: &str = "report.md";
 /// File name of the aggregate the store keeps for the newest run.
 pub(crate) const SUMMARY_ARTIFACT: &str = "summary.json";
 /// File name of the prices this stamp's samples were costed at.
-pub(crate) const PRICING_ARTIFACT: &str = "pricing.json";
+pub(crate) const PRICING_ARTIFACT: &str = "prices.json";
 /// File name of the journal that makes a stamp resumable.
 pub(crate) const RESUME_ARTIFACT: &str = "resume.json";
 
 /// Why a stage is recorded as failed when the target no longer has its run.
 pub(crate) const VANISHED_REASON: &str = "the recorded run no longer exists on the target";
 
-/// Longest patch a judge is given. A larger delivery is truncated and marked, never silently cut.
-pub(crate) const MAX_PATCH_BYTES: usize = 256 * 1024;
+/// Phrase a reason uses when the sample had no change in evidence.
+///
+/// The judge is told to write it, and an earlier stamp's placeholder carries it too, so both read
+/// as "nothing was measured" instead of as a judged failure.
+pub(crate) const NO_EVIDENCE_PREFIX: &str = "no evidence: ";
+/// How many distinct unmeasured reasons one arm's note repeats before it counts the rest.
+const MAX_NOTE_CAUSES: usize = 4;
 
-const TRUNCATED_MARKER: &str = "\n… [patch truncated]\n";
+/// Longest verdict reason kept, so one judge cannot paste a diff or a log into the summary.
+pub(crate) const MAX_REASON_CHARS: usize = 400;
+
+/// Openings that mean a reason contains pasted command output rather than an explanation.
+const PASTED_EVIDENCE_MARKERS: &[&str] = &["\ndiff --git ", "\n@@ ", "\n+++ b/", "\n--- a/"];
 
 /// One trait's verdict, as the judge graph returns it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -94,9 +100,17 @@ pub struct JudgeInput {
     pub task: String,
     /// The eval's criteria as the judge graph's `traits` string.
     pub traits: String,
-    /// The patch of this sample's own delivered change, or a `no evidence: ...` placeholder
-    /// naming why no change could be read.
-    pub patch: String,
+    /// The repository the platform checked out at `tip_revision`.
+    ///
+    /// It names what the judge can open there rather than a directory on the machine that submitted
+    /// the run, which the judge could never reach. The value is the run's target branch, so it says
+    /// which repository and base branch the range was compared against; the judged change itself is
+    /// always `base_revision..tip_revision`, not the branch tip.
+    pub repository: String,
+    /// The revision the sample started from; the comparison's left side.
+    pub base_revision: String,
+    /// The revision the sample delivered; the comparison's right side.
+    pub tip_revision: String,
 }
 
 /// How one sample run settled.
@@ -138,16 +152,30 @@ pub struct JudgeResult {
     pub status: SampleStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verdicts: Vec<Verdict>,
+    /// Every attempt this pass made, in order, so a retried judge keeps its history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<JudgeAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
-/// The delivery one sample recorded and the diff derived from it.
+/// One judge attempt's settled identity and outcome.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JudgeAttempt {
+    /// The platform run that made the attempt.
+    pub run_id: String,
+    pub status: SampleStatus,
+    /// Why the attempt could not answer, when it could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The delivery one sample recorded and the range its judge read.
 ///
 /// The delivery fields are the sample's own recorded receipt, carried into the aggregate so a
 /// reader of `summary.json` alone can find the review and the revision a sample published. The
-/// diff fields say which change the judge was actually given; `problem` is the exact
-/// `no evidence: ...` placeholder it read when no patch could be produced.
+/// base and tip are the range the judge read, so they say which change it was given.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Delivery {
@@ -163,34 +191,36 @@ pub struct Delivery {
     /// The review's public commit URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_url: Option<String>,
-    /// The revision the sample was pinned to, which begins the diff.
+    /// The revision the sample was pinned to, which begins the range the judge reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_revision: Option<String>,
-    /// The revision the diff ends at, which is where the judge was submitted.
+    /// The revision the sample delivered, which is where the judge was launched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tip_revision: Option<String>,
-    /// Merged parents the diff reduction removed from the delivered head.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub merged_revisions: Vec<String>,
-    /// The exact `no evidence: ...` placeholder the judge read instead of a patch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub problem: Option<String>,
 }
 
 impl Delivery {
     /// Read the delivery receipt a sample's terminal output records.
     ///
-    /// Only a receipt that names a head revision carries delivery evidence. An old stamp predates
-    /// `judge/diff.json`, so this is also how its recorded receipt is regenerated for the report
-    /// instead of inventing diff provenance it never recorded.
+    /// Only a receipt that names a head revision carries delivery evidence. The judge reads the
+    /// range this receipt names, so the report never has to invent provenance: it records the base
+    /// the sample started from and the head it published.
+    ///
+    /// The receipt names no base of its own, because delivery may have integrated the target before
+    /// publishing and does not report that merged revision. The arm's pin is therefore the only base
+    /// the record can prove, and it is what the aggregate records rather than a guessed one.
     pub(crate) fn recorded(output: &Value) -> Option<Self> {
-        let head = output.get("headRevision")?.as_str()?.trim();
+        let head = output
+            .get("headRevision")
+            .or_else(|| output.get("delivery")?.get("headRevision"))?;
+        let head = head.as_str()?.trim();
         if head.is_empty() {
             return None;
         }
         let links = output.get("links");
         Some(Self {
             head_revision: Some(head.to_owned()),
+            base_revision: None,
             pull_request_id: string_field(output, "pullRequestId"),
             url: links.and_then(|links| string_field(links, "url")),
             commit_url: links.and_then(|links| string_field(links, "commitUrl")),
@@ -200,27 +230,15 @@ impl Delivery {
 
     /// Keep the record when it says anything about the change the sample was judged on.
     ///
-    /// A sample that judged a declared patch has no receipt, but it still records the base and tip
-    /// its diff spans, so the aggregate can name the revision the judge inspected without
-    /// pretending a delivery happened.
+    /// A sample with no receipt still records the base it started from, so the aggregate can name
+    /// the revision the judge inspected without pretending a delivery happened.
     fn evidence(self) -> Option<Self> {
         (self.head_revision.is_some()
             || self.pull_request_id.is_some()
             || self.base_revision.is_some()
-            || self.tip_revision.is_some()
-            || self.problem.is_some())
+            || self.tip_revision.is_some())
         .then_some(self)
     }
-}
-
-/// The artifact `judge/diff.json`: the sample's delivery evidence and the exact patch judged.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct DiffRecord {
-    /// The delivery the sample recorded and the diff derived from it.
-    pub delivery: Delivery,
-    /// The exact patch handed to the judge, or its `no evidence: ...` placeholder.
-    pub patch: String,
 }
 
 fn string_field(value: &Value, field: &str) -> Option<String> {
@@ -255,6 +273,9 @@ pub struct SampleSummary {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verdicts: Vec<Verdict>,
+    /// The criteria this sample could not measure, with the capability each needed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmeasured: Vec<Unmeasured>,
     /// This sample's weighted pass rate; absent when it recorded no verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
@@ -285,6 +306,8 @@ pub struct ArmSummary {
     pub failed: u32,
     pub verdicts: u32,
     pub passed: u32,
+    /// Criterion measurements this arm could not make, counted over its samples.
+    pub unmeasured: u32,
     /// Mean quality over every sample that recorded a verdict; absent when none did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
@@ -305,6 +328,13 @@ pub struct ArmSummary {
     /// Absent when the arm ran several models or none, which `models` distinguishes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The provider this arm's single `(provider, model)` pair ran.
+    ///
+    /// A model identifier is opaque, so an identifier the catalog lists once per provider cannot be
+    /// priced without saying which provider's rate the arm actually paid; the unpriced note names
+    /// this pair instead of printing every provider that offers the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// Distinct provider and model pairs this arm's nodes named.
     ///
     /// A model identifier is opaque, so the same identifier under two providers is two rates. An
@@ -748,15 +778,21 @@ pub(crate) fn stamp_pin(
                     document.slug, arm.id
                 ))
             })?;
-            let revision = source.revision.as_ref().ok_or_else(|| {
-                EvalError::Invalid(format!(
-                    "eval {:?} arm {:?} is not pinned to a revision",
-                    document.slug, arm.id
-                ))
-            })?;
+            // `arm_source` accepts only an exact commit, so the pin records the revision every
+            // sample and every resume submits; there is no branch name for Git to resolve later.
+            let selector = source
+                .revision
+                .as_ref()
+                .map(|revision| revision.as_str())
+                .ok_or_else(|| {
+                    EvalError::Invalid(format!(
+                        "eval {:?} arm {:?} resolved no exact revision to pin",
+                        document.slug, arm.id
+                    ))
+                })?;
             Ok(StampArm {
                 id: arm.id.clone(),
-                revision: revision.as_str().to_owned(),
+                revision: selector.to_owned(),
             })
         })
         .collect::<Result<Vec<_>, EvalError>>()?;
@@ -775,6 +811,16 @@ pub(crate) fn document_digest(document: &EvalDocument) -> Result<String, EvalErr
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(document)?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// One criterion the eval recorded as unmeasured, and the capability it would have needed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Unmeasured {
+    /// The criterion that was never measured.
+    pub id: String,
+    /// Why it could not be: `no evidence: ...` plus the missing capability.
+    pub reason: String,
 }
 
 /// One sample's recorded evidence, as read back from its directory.
@@ -809,16 +855,22 @@ pub(crate) fn read_evidence(
     } else {
         None
     };
-    let delivery = match read_result::<DiffRecord>(
-        &directory.join(JUDGE_DIRECTORY).join(JUDGE_DIFF_ARTIFACT),
-    )? {
-        Some(record) => record.delivery.evidence(),
-        None => result
-            .output
+    let mut delivery = result
+        .output
+        .as_ref()
+        .and_then(Delivery::recorded)
+        .unwrap_or_default();
+    // The judge reads `base..head`, so both sides of the comparison are recorded here and no patch
+    // is copied to describe the change. A sample that published nothing still records the base it
+    // was pinned to, so the aggregate never invents a range it never read.
+    delivery.base_revision = delivery.base_revision.take().or_else(|| {
+        source
+            .revision
             .as_ref()
-            .and_then(Delivery::recorded)
-            .and_then(Delivery::evidence),
-    };
+            .map(|revision| revision.as_str().to_owned())
+    });
+    delivery.tip_revision = delivery.head_revision.clone();
+    let delivery = delivery.evidence();
     Ok(Some(SampleEvidence {
         source,
         result,
@@ -848,6 +900,16 @@ pub(crate) fn stamp_incomplete(stamp: &Path, document: &EvalDocument) -> Result<
     Ok(false)
 }
 
+/// Catalog the eval tests price against instead of fetching models.dev.
+#[cfg(test)]
+static TEST_CATALOG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Use the test catalog, once per test process.
+#[cfg(test)]
+pub(crate) fn use_test_catalog() {
+    TEST_CATALOG.get_or_init(|| r#"{"gpt-6.1-sol":{"input":1.0,"output":2.0}}"#.to_owned());
+}
+
 /// The prices this stamp costed its samples at.
 ///
 /// A stamp fetches the catalog once and records what it found, so every later pass reduces the same
@@ -861,13 +923,40 @@ pub(crate) async fn prices(
     if let Some(recorded) = read_result::<PricingSnapshot>(&path)? {
         return Ok(Some(recorded));
     }
-    let Some(pricing) = &document.scoring.pricing else {
+    let pairs = document
+        .arms
+        .iter()
+        .flat_map(arm_models)
+        .collect::<BTreeSet<_>>();
+    if pairs.is_empty() {
         return Ok(None);
+    }
+    let pricing = document.scoring.pricing.clone().unwrap_or_default();
+    // Tests price from a catalog beside them so the eval gate never waits on models.dev; the
+    // seam is compiled out of every real binary.
+    #[cfg(test)]
+    if let Some(body) = TEST_CATALOG.get() {
+        let snapshot = match super::pricing::snapshot(
+            pricing.source(),
+            body.as_bytes(),
+            &pricing.models,
+            &pairs,
+        ) {
+            Ok(snapshot) => snapshot,
+            Err(error) => super::pricing::failed(pricing.source(), error),
+        };
+        write_json_checked(&path, &snapshot)?;
+        return Ok(Some(snapshot));
+    }
+    let snapshot = match super::pricing::fetch(pricing.source(), &pricing.models, &pairs).await {
+        Ok(snapshot) => {
+            // Only a readable catalog is recorded, so a failure stays retryable, but the
+            // failure still reaches the report instead of silently reporting no cost.
+            write_json_checked(&path, &snapshot)?;
+            snapshot
+        }
+        Err(error) => super::pricing::failed(pricing.source(), error),
     };
-    let Ok(snapshot) = super::pricing::fetch(pricing.source(), &pricing.models).await else {
-        return Ok(None);
-    };
-    write_json_checked(&path, &snapshot)?;
     Ok(Some(snapshot))
 }
 
@@ -913,13 +1002,15 @@ pub(crate) fn sample_summary(
     } = evidence;
     let mut status = result.status;
     let mut reason = result.reason.clone();
+    let judged = judged_criteria(document);
     let mut verdicts = Vec::new();
     if let Some(mut judge) = judge {
         normalize_judge(&mut judge);
         verdicts = judge.verdicts;
-        if judge.status == SampleStatus::Failed {
+        if judge.status == SampleStatus::Failed && !judged.is_empty() {
             // The judge is part of the measurement: a failed judge is a failed sample, not a
-            // success that merely lacks verdicts.
+            // success that merely lacks verdicts. A document whose criteria are all commands has
+            // no trait for a judge to decide, so it stays unmeasured rather than failed.
             status = SampleStatus::Failed;
             reason = Some(format!(
                 "judge run {} failed: {}",
@@ -928,9 +1019,33 @@ pub(crate) fn sample_summary(
             ));
         }
     }
+    // A command-declared criterion is never judged: this eval runs entirely on the platform, which
+    // cannot execute a local gate, so the criterion is recorded as unmeasured rather than silently
+    // passed, failed, or left to a judge that never saw it run.
+    let mut unmeasured = unmeasured_criteria(document);
+    // A sample that delivered no head revision has no commit range for a judge to read, so every
+    // criterion the judge would decide records its own missing-evidence reason rather than a score
+    // the judge never gave.
+    if document.judge.is_some()
+        && delivery
+            .as_ref()
+            .and_then(|d| d.tip_revision.as_ref())
+            .is_none()
+    {
+        for criterion in &judged {
+            unmeasured.push(Unmeasured {
+                id: criterion.id.clone(),
+                reason: format!(
+                    "{NO_EVIDENCE_PREFIX}the sample delivered no head revision, so its judge had \
+                     no commit range to read for {:?}",
+                    criterion.id
+                ),
+            });
+        }
+    }
     let score = {
         let recorded = verdicts.iter().collect::<Vec<_>>();
-        weighted_score(&document.scoring.criteria, &recorded)
+        weighted_score(&judged, &recorded)
     };
     SampleSummary {
         arm: arm.id.clone(),
@@ -942,6 +1057,7 @@ pub(crate) fn sample_summary(
         status,
         reason,
         verdicts,
+        unmeasured,
         score,
         duration_ms: result.duration_ms,
         usage: result.usage,
@@ -1024,11 +1140,34 @@ pub(crate) fn normalize_judge(judge: &mut JudgeResult) {
         if verdict.pass && reports_no_evidence(&verdict.reason) {
             verdict.pass = false;
             let reason = verdict.reason.trim_start();
-            if !reason.starts_with(super::diff::NO_EVIDENCE_PREFIX) {
-                verdict.reason = format!("{}{reason}", super::diff::NO_EVIDENCE_PREFIX);
+            if !reason.starts_with(NO_EVIDENCE_PREFIX) {
+                verdict.reason = format!("{NO_EVIDENCE_PREFIX}{reason}");
             }
         }
+        verdict.reason = bound_reason(&verdict.reason);
     }
+}
+
+/// Bound one verdict's reason, so a judge cannot turn the summary into a transcript.
+///
+/// Pasted command output is cut at its first marker and named, and an over-long explanation is
+/// truncated on a character boundary; the `no evidence: ` prefix survives both because it is a
+/// prefix rather than the length being kept.
+fn bound_reason(reason: &str) -> String {
+    let mut reason = reason.trim().to_owned();
+    if let Some(cut) = PASTED_EVIDENCE_MARKERS
+        .iter()
+        .filter_map(|marker| reason.find(marker))
+        .min()
+    {
+        reason.truncate(cut);
+        reason.push_str(" … [pasted output removed]");
+    }
+    if reason.chars().count() > MAX_REASON_CHARS {
+        reason = reason.chars().take(MAX_REASON_CHARS).collect();
+        reason.push('…');
+    }
+    reason
 }
 
 fn reports_no_evidence(reason: &str) -> bool {
@@ -1123,16 +1262,20 @@ pub(crate) fn task(document: &EvalDocument) -> Result<String, EvalError> {
 
 /// Build the judge input for one sample.
 ///
-/// The criteria are the traits the judge decides: each criterion is one acceptance trait, sent to
-/// the judge as the JSON string its graph contract declares.
-pub(crate) fn judge_input(document: &EvalDocument, patch: &str) -> Result<JudgeInput, EvalError> {
-    let criteria = &document.scoring.criteria;
-    if criteria.is_empty() {
-        return Err(EvalError::Invalid(format!(
-            "eval {:?} asks for a judge but declares no scoring criteria to judge",
-            document.slug
-        )));
-    }
+/// The criteria are the traits the judge decides: each judged criterion is one acceptance trait,
+/// sent to the judge as the JSON string its graph contract declares. The judge is launched at the
+/// delivered revision, so it reads `baseRevision..tipRevision` itself and no patch is copied into
+/// the input, where it could only be truncated.
+pub(crate) fn judge_input(
+    document: &EvalDocument,
+    repository: &str,
+    base: &str,
+    tip: &str,
+) -> Result<JudgeInput, EvalError> {
+    // A document whose criteria are all commands has no trait for a judge to decide. It is admitted,
+    // so the input names the range with an empty trait list rather than failing the pass: the
+    // reduction records those criteria as unmeasured on its own.
+    let criteria = judged_criteria(document);
     let traits = criteria
         .iter()
         .map(|criterion| {
@@ -1145,22 +1288,40 @@ pub(crate) fn judge_input(document: &EvalDocument, patch: &str) -> Result<JudgeI
     Ok(JudgeInput {
         task: task(document)?,
         traits: serde_json::to_string(&traits)?,
-        patch: truncate_patch(patch),
+        repository: repository.to_owned(),
+        base_revision: base.to_owned(),
+        tip_revision: tip.to_owned(),
     })
 }
 
-/// Bound one patch so a single artifact stays readable.
-fn truncate_patch(patch: &str) -> String {
-    if patch.len() <= MAX_PATCH_BYTES {
-        return patch.to_owned();
-    }
-    let mut end = MAX_PATCH_BYTES;
-    while !patch.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut truncated = patch[..end].to_owned();
-    truncated.push_str(TRUNCATED_MARKER);
-    truncated
+/// The criteria a judge decides: every declared criterion that names no command.
+pub(crate) fn judged_criteria(document: &EvalDocument) -> Vec<EvalCriterion> {
+    document
+        .scoring
+        .criteria
+        .iter()
+        .filter(|criterion| criterion.command.is_none())
+        .cloned()
+        .collect()
+}
+
+/// The criteria this platform cannot measure, with the capability each one would need.
+pub(crate) fn unmeasured_criteria(document: &EvalDocument) -> Vec<Unmeasured> {
+    document
+        .scoring
+        .criteria
+        .iter()
+        .filter(|criterion| criterion.command.is_some())
+        .map(|criterion| Unmeasured {
+            id: criterion.id.clone(),
+            reason: format!(
+                "{NO_EVIDENCE_PREFIX}the criterion {:?} is declared as a command, and running a \
+                 gate command in a sample's checkout is not a capability this eval's platform \
+                 target has; the command was not run, so the criterion is unmeasured",
+                criterion.id
+            ),
+        })
+        .collect()
 }
 
 /// Parse the verdicts a judge run returned, failing on a malformed or unaddressable judge output.
@@ -1232,9 +1393,18 @@ pub(crate) fn summarize(
         .as_ref()
         .map(|pricing| &pricing.models);
     for sample in &mut samples {
-        let reference = references.and_then(|references| {
-            let model = sole_model(models.get(&sample.arm)?)?;
+        let pair = models.get(&sample.arm).and_then(sole_pair);
+        // The eval's own map is the override, keyed by identifier, and the catalog's pair match is
+        // the fallback: one identifier may be priced differently per provider the arms ran.
+        let declared = references.and_then(|references| {
+            let (_, model) = pair?;
             references.get(model)
+        });
+        let reference = declared.map(String::as_str).or_else(|| {
+            pricing.and_then(|pricing| {
+                let (provider, model) = pair?;
+                pricing.reference(&format!("{provider}/{model}"))
+            })
         });
         sample.cost_usd = match (pricing, reference, sample.usage.as_ref()) {
             (Some(pricing), Some(reference), Some(usage)) => pricing.cost(reference, usage),
@@ -1269,14 +1439,18 @@ pub(crate) fn summarize(
                 failed: total.failed,
                 verdicts: total.verdicts,
                 passed: total.passed,
+                unmeasured: total.unmeasured,
                 score: mean(&total.quality),
                 score_median: median(&total.quality),
                 measured: count(total.measured.durations.len()),
                 duration_ms_mean: measured.time,
                 duration_ms_median: measured_median.time,
                 model: arm_models
-                    .and_then(|models| sole_model(models))
-                    .map(str::to_owned),
+                    .and_then(|models| sole_pair(models))
+                    .map(|(_, model)| model.clone()),
+                provider: arm_models
+                    .filter(|models| models.len() == 1)
+                    .and_then(|models| models.iter().next().map(|(provider, _)| provider.clone())),
                 models: arm_models.map_or(0, |models| count(models.len())),
                 priced: count(total.priced.cost.len()),
                 cost_usd_mean: priced.cost,
@@ -1352,6 +1526,7 @@ struct ArmTotals {
     failed: u32,
     verdicts: u32,
     passed: u32,
+    unmeasured: u32,
     quality: Vec<f64>,
     measured: ArmPopulation,
     priced: ArmPopulation,
@@ -1372,6 +1547,12 @@ fn arm_totals(arm: &EvalArm, samples: &[SampleSummary]) -> ArmTotals {
         .flat_map(|sample| sample.verdicts.iter())
         .collect::<Vec<_>>();
     let passed = verdicts.iter().filter(|verdict| verdict.pass).count();
+    // Unmeasured criteria are counted per sample and summed, so the arm states how much of its
+    // rubric the platform could not measure instead of hiding it in the mean.
+    let unmeasured = recorded
+        .iter()
+        .map(|sample| sample.unmeasured.len())
+        .sum::<usize>();
     // Quality describes every sample that recorded a verdict. Time describes the smaller population
     // that also recorded it, and cost the smaller population that also recorded a price. The three
     // are never mixed.
@@ -1400,6 +1581,7 @@ fn arm_totals(arm: &EvalArm, samples: &[SampleSummary]) -> ArmTotals {
         failed: count(recorded.len().saturating_sub(succeeded)),
         verdicts: count(verdicts.len()),
         passed: count(passed),
+        unmeasured: count(unmeasured),
         quality: recorded.iter().filter_map(|sample| sample.score).collect(),
         measured,
         priced,
@@ -1485,11 +1667,12 @@ fn arm_models(arm: &EvalArm) -> BTreeSet<(String, String)> {
 }
 
 /// The one model identifier an arm ran, or `None` when it ran none or several.
-fn sole_model(models: &BTreeSet<(String, String)>) -> Option<&str> {
+/// The one `(provider, model)` pair an arm ran, when it ran exactly one.
+fn sole_pair(models: &BTreeSet<(String, String)>) -> Option<&(String, String)> {
     if models.len() != 1 {
         return None;
     }
-    models.iter().next().map(|(_, model)| model.as_str())
+    models.iter().next()
 }
 
 /// Every counter one sample's usage reported, so its cost figure has its evidence beside it.
@@ -1570,11 +1753,22 @@ pub(crate) fn report(summary: &RunSummary) -> String {
         let _ = writeln!(report, "- Baseline: `{baseline}`");
     }
     if let Some(pricing) = &summary.pricing {
-        let _ = writeln!(
-            report,
-            "- Prices: `{}` fetched at {} (Unix epoch milliseconds)",
-            pricing.source, pricing.fetched_at
-        );
+        match &pricing.error {
+            Some(error) => {
+                let _ = writeln!(
+                    report,
+                    "- Prices: `{}` could not be read: {error}",
+                    pricing.source
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    report,
+                    "- Prices: `{}` fetched at {} (Unix epoch milliseconds)",
+                    pricing.source, pricing.fetched_at
+                );
+            }
+        }
     }
     if !summary.models.is_empty() {
         let _ = writeln!(report, "- Mapped models: {}", mapped_models(summary));
@@ -1625,19 +1819,24 @@ pub(crate) fn report(summary: &RunSummary) -> String {
     report.push('\n');
     let _ = writeln!(
         report,
-        "| Arm | Samples | Succeeded | Failed | Passed | Verdicts | Quality | Quality (median) |"
+        "| Arm | Samples | Succeeded | Failed | Passed | Verdicts | Unmeasured | Quality | Quality \
+         (median) |"
     );
-    let _ = writeln!(report, "| --- | --- | --- | --- | --- | --- | --- | --- |");
+    let _ = writeln!(
+        report,
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+    );
     for arm in &summary.arms {
         let _ = writeln!(
             report,
-            "| {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             arm.id,
             arm.samples,
             arm.succeeded,
             arm.failed,
             arm.passed,
             arm.verdicts,
+            arm.unmeasured,
             decimal(arm.score),
             decimal(arm.score_median),
         );
@@ -1733,20 +1932,17 @@ pub(crate) fn report(summary: &RunSummary) -> String {
     report.push('\n');
     let _ = writeln!(
         report,
-        "| Arm | Sample | Head revision | Pull request | Base revision | Diff tip | Merged \
-         revisions | Review | Commit | Diff |"
+        "| Arm | Sample | Head revision | Pull request | Base revision | Tip revision | Review | \
+         Commit |"
     );
-    let _ = writeln!(
-        report,
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
-    );
+    let _ = writeln!(report, "| --- | --- | --- | --- | --- | --- | --- | --- |");
     for sample in &summary.samples {
         let Some(delivery) = &sample.delivery else {
             continue;
         };
         let _ = writeln!(
             report,
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} |",
             sample.arm,
             sample.sample,
             delivery.head_revision.as_deref().unwrap_or("n/a"),
@@ -1756,14 +1952,8 @@ pub(crate) fn report(summary: &RunSummary) -> String {
                 .map_or_else(|| "n/a".to_owned(), |id| format!("#{id}"),),
             delivery.base_revision.as_deref().unwrap_or("n/a"),
             delivery.tip_revision.as_deref().unwrap_or("n/a"),
-            if delivery.merged_revisions.is_empty() {
-                "n/a".to_owned()
-            } else {
-                delivery.merged_revisions.join(", ")
-            },
             delivery.url.as_deref().unwrap_or("n/a"),
             delivery.commit_url.as_deref().unwrap_or("n/a"),
-            escape_cell(delivery.problem.as_deref().unwrap_or("delivered")),
         );
     }
     report.push('\n');
@@ -1860,35 +2050,57 @@ fn complete_usage(summary: &RunSummary, arm: &str) -> usize {
 
 /// Why one arm's samples have no cost, named as precisely as the recorded evidence allows.
 ///
-/// Usage the run never reported completely cannot be priced whatever the catalog says, so that
-/// reason comes first. What remains is a missing model, several models whose rates would be mixed,
-/// or one model the recorded prices do not cover.
+/// The cause is derived from the recorded population in one order, so the note never names a
+/// later cause while an earlier one is the real reason: usage the run never reported completely
+/// cannot be priced whatever the catalog says; an arm with no model-bearing node has nothing to
+/// price; an arm that ran several `(provider, model)` pairs has no single rate; and only then does
+/// the note name the one model the recorded prices lack, including the candidates the catalog
+/// stated for an identifier it prices under several providers.
 fn unpriced_note(summary: &RunSummary, arm: &ArmSummary) -> String {
     if complete_usage(summary, &arm.id) == 0 {
         return format!(
-            "arm `{}` recorded no complete run-wide usage, so its cost is unmeasured",
+            "arm `{}` recorded no complete run-wide usage (`usage.complete: false`), so its cost is \
+             unmeasured",
             arm.id
         );
     }
     if arm.models == 0 {
         return format!(
-            "arm `{}` names no model, so its run-wide usage cannot be priced",
+            "arm `{}` has no model-bearing node, so its run-wide usage cannot be priced",
             arm.id
         );
     }
     if arm.models > 1 {
         return format!(
-            "arm `{}` runs {} models, so no single price describes its run-wide usage and its cost \
-             is unmeasured",
+            "arm `{}` ran {} `(provider, model)` pairs, so no single price describes its run-wide \
+             usage and its cost is unmeasured",
             arm.id, arm.models
         );
     }
     match arm.model.as_deref() {
-        Some(model) => format!(
-            "arm `{}` uses model `{model}`, which the recorded prices do not cover, so its cost is \
-             unmeasured",
-            arm.id
-        ),
+        Some(model) => match summary.pricing.as_ref().and_then(|pricing| {
+            let provider = arm.provider.as_deref()?;
+            pricing.ambiguous.get(&format!("{provider}/{model}"))
+        }) {
+            Some(references) => {
+                let pair = arm.provider.as_deref().map_or_else(
+                    || format!("model `{model}`"),
+                    |provider| format!("`{provider}/{model}`"),
+                );
+                format!(
+                    "arm `{}` uses {pair}, which the catalog prices under {} providers and not \
+                     under its own, so its cost is unmeasured until `scoring.pricing.models` names \
+                     a reference for it",
+                    arm.id,
+                    references.len()
+                )
+            }
+            None => format!(
+                "arm `{}` uses model `{model}`, which the recorded prices do not cover, so its \
+                 cost is unmeasured",
+                arm.id
+            ),
+        },
         None => format!(
             "arm `{}` names no single model, so no single price describes its run-wide usage",
             arm.id
@@ -1899,6 +2111,16 @@ fn unpriced_note(summary: &RunSummary, arm: &ArmSummary) -> String {
 /// Explain every figure the recorded evidence cannot support, so `n/a` never stands unexplained.
 fn notes(summary: &RunSummary) -> Vec<String> {
     let mut notes = Vec::new();
+    if let Some(error) = summary
+        .pricing
+        .as_ref()
+        .and_then(|pricing| pricing.error.as_deref())
+    {
+        notes.push(format!(
+            "the price catalog could not be read ({error}), so cost and efficiency are unmeasured \
+             for this pass"
+        ));
+    }
     for arm in &summary.arms {
         if arm.samples == 0 {
             notes.push(format!("arm `{}` recorded no sample", arm.id));
@@ -1909,6 +2131,43 @@ fn notes(summary: &RunSummary) -> Vec<String> {
             notes.push(format!(
                 "arm `{}` recorded no verdict, so its quality is unmeasured",
                 arm.id
+            ));
+        }
+        if arm.unmeasured > 0 {
+            // The recorded reasons say why each criterion was not measured: a gate command this
+            // platform cannot run, or a sample that delivered no range for its judge. The note
+            // repeats those reasons instead of asserting one cause for all of them.
+            let mut causes: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+            for sample in summary.samples.iter().filter(|sample| sample.arm == arm.id) {
+                for unmeasured in &sample.unmeasured {
+                    causes
+                        .entry(bound_reason(&unmeasured.reason))
+                        .or_default()
+                        .insert(unmeasured.id.as_str());
+                }
+            }
+            let mut explained = causes
+                .iter()
+                .map(|(reason, ids)| {
+                    let names = ids
+                        .iter()
+                        .map(|id| format!("`{id}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{names}: {reason}")
+                })
+                .collect::<Vec<_>>();
+            if explained.len() > MAX_NOTE_CAUSES {
+                let omitted = explained.len() - MAX_NOTE_CAUSES;
+                explained.truncate(MAX_NOTE_CAUSES);
+                explained.push(format!("and {omitted} more recorded reasons"));
+            }
+            notes.push(format!(
+                "arm `{}` recorded {} unmeasured criteria, each with the reason its own \
+                 measurement recorded ({}), so its quality covers only what it measured",
+                arm.id,
+                arm.unmeasured,
+                explained.join("; ")
             ));
         }
         if arm.measured == 0 {
@@ -1950,6 +2209,20 @@ fn notes(summary: &RunSummary) -> Vec<String> {
                 arm.id, arm.tokens
             ));
         }
+    }
+    if summary.arms.iter().any(|arm| arm.samples > 0) {
+        // The capabilities this design needs and the target lacks are requested here rather than
+        // simulated on the operator's machine: the report is the channel back to the platform.
+        notes.push(
+            "platform capabilities this eval requests: a hosted run that executes one declared \
+             command and returns its exit code with bounded output, so a gate criterion can be \
+             measured; a hosted run that creates and reports its own delivery branch; and more \
+             than one verifier attempt per node, which the target refuses with `run validation \
+             failed: executable node judge uses unsupported native-v2 attempt count 3`. The judge \
+             keeps one attempt and retries as fresh runs, so it does not depend on the last item, \
+             but a target that admitted more could retry one verified node in place"
+                .to_owned(),
+        );
     }
     if summary.pricing.is_none() {
         if summary.arms.iter().any(|arm| arm.samples > 0) {

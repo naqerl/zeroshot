@@ -1156,7 +1156,7 @@ Commands:
   show    Show one eval document as JSON
   create  Store a self-contained eval JSON document
   clean   Remove a stored eval and the run bundles published for it
-  run     Run one stored eval's samples on its target and judge the delivered patches
+  run     Run one stored eval's samples on its target and judge the delivered changes
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1257,9 +1257,9 @@ Options:
 #### `zeroshot eval run`
 
 ```text
-Run one stored eval's samples on its target and judge the delivered patches.
+Run one stored eval's samples on its target and judge the delivered changes.
 
-Every sample is delivered onto a branch of its own, named `eval/<slug>/<arm>/<sample>-<stamp>` and created at the arm's pinned revision before the sample is submitted. A sample therefore never integrates another sample's commits, and a stamp that stops halfway leaves each run it did measure on its own branch. Those branches outlive the stamp's bundle too, because the target's reviews reference them: delete a stamp's branches with `git push origin --delete` once its reviews are no longer needed.
+Every sample is delivered onto a branch of its own, named `eval/<slug>/<arm>/<sample>-<stamp>` and created by the target at the arm's pinned revision when it accepts the sample. A sample therefore never integrates another sample's commits, and a stamp that stops halfway leaves each run it did measure on its own branch. Those branches outlive the stamp's bundle too, because the target's reviews reference them: delete a stamp's branches with `git push origin --delete` once its reviews are no longer needed.
 
 Usage: zeroshot eval run [OPTIONS] <SLUG>
 
@@ -1301,7 +1301,7 @@ Commands:
   show    Show one eval document as JSON
   create  Store a self-contained eval JSON document
   clean   Remove a stored eval and the run bundles published for it
-  run     Run one stored eval's samples on its target and judge the delivered patches
+  run     Run one stored eval's samples on its target and judge the delivered changes
   help    Print this message or the help of the given subcommand(s)
 ```
 

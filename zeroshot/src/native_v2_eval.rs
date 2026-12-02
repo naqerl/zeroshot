@@ -29,8 +29,6 @@ use thiserror::Error;
 
 #[path = "native_v2_eval/config.rs"]
 pub(crate) mod config;
-#[path = "native_v2_eval/diff.rs"]
-pub(crate) mod diff;
 #[path = "native_v2_eval/pricing.rs"]
 pub(crate) mod pricing;
 #[path = "native_v2_eval/run.rs"]
@@ -47,15 +45,23 @@ pub const EVAL_SCHEMA: &str = "zeroshot.eval/v1";
 
 /// Worker reference reserved for the judge step of the built-in eval-judge template.
 ///
-/// Judging writes no file, so admission lets this one step retry a transient provider failure while
-/// every other authored step keeps a single attempt.
+/// The judge declares one attempt, like every authored step, because a target admits no more
+/// (`unsupported native-v2 attempt count 3`). A failed judge stage is retried by the eval client as
+/// a fresh run of this same reference, which records each run beside the sample.
 pub(crate) const EVAL_JUDGE_WORKER_REF: &str = "builtin.eval.judge@1";
 
 /// Attempts the eval judge step declares, and the ceiling admission applies to it.
 ///
-/// The hosted target this fork talks to admits one attempt per verifier step, so the judge
-/// declares one; a second is refused at admission with `unsupported native-v2 attempt count 2`.
+/// A target admits one step attempt, so a judge that declared more would be refused before it ran
+/// (`unsupported native-v2 attempt count 3`). The authored step therefore keeps one attempt and the
+/// eval client asks for [`EVAL_JUDGE_RUNS`] runs instead, which needs no admission change.
 pub(crate) const EVAL_JUDGE_ATTEMPTS: u64 = 1;
+
+/// Judge runs one judge stage may ask the platform for, each recorded beside the sample.
+///
+/// This is a client-side resubmission count, not a node attempt: it costs one platform run per
+/// attempt and leaves the admitted graph exactly as authored.
+pub(crate) const EVAL_JUDGE_RUNS: u32 = 3;
 
 const MAX_ID_BYTES: usize = 128;
 
@@ -99,7 +105,10 @@ pub struct EvalDocument {
 pub struct EvalArm {
     /// Stable arm identifier used by scoring.
     pub id: String,
-    /// Source revision or branch the arm executes.
+    /// Exact commit the arm executes, which every sample and its judge start from.
+    ///
+    /// An eval never runs Git, so this is refused unless it is already an object id: a branch name
+    /// would have to be resolved against the repository before it could be submitted.
     pub head: String,
     /// Complete graph for this arm.
     pub graph: GraphSpec,
@@ -138,8 +147,8 @@ pub struct EvalScoring {
 
 /// Where each runtime model identifier is priced.
 ///
-/// A model identifier is opaque provider-owned text, so the catalog entry that prices it is
-/// declared here instead of being derived from the identifier.
+/// The catalog is fetched whether or not this block is declared: a model is priced from its arm's
+/// `(provider, model)` pair, and this map only overrides an identifier the catalog cannot resolve.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EvalPricing {
@@ -150,8 +159,10 @@ pub struct EvalPricing {
     pub source: Option<String>,
     /// Catalog reference for each runtime model identifier, as `provider/model`.
     ///
-    /// The catalog is fetched once per stamp and recorded with the samples it prices; a model this
-    /// map does not name is left unpriced rather than guessed.
+    /// The catalog is fetched once per stamp and recorded with the samples it prices. This map is an
+    /// override, not the switch: a model it does not name is resolved from the catalog by the
+    /// `(provider, model)` pair its arm ran, and every model the catalog cannot place is named in
+    /// the report.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, String>,
 }
@@ -205,6 +216,13 @@ pub struct EvalCriterion {
     /// Positive criterion weight.
     #[serde(default = "default_weight")]
     pub weight: f64,
+    /// Command that would produce this criterion's evidence.
+    ///
+    /// A command-declared criterion is never judged: the platform this eval runs on has no
+    /// capability to execute a gate, so the criterion is recorded as unmeasured instead of being
+    /// silently passed or failed by a judge that never saw it run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// Stable listing row for one stored eval.

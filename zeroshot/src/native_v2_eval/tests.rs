@@ -425,87 +425,13 @@ fn verdicts_reject_unknown_criteria_and_score_duplicates_at_most_once() {
     assert_eq!(weighted_score(criteria, &recorded), Some(0.0));
 }
 
-fn git(workspace: &std::path::Path, arguments: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .current_dir(workspace)
-        .args(arguments)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env("GIT_AUTHOR_NAME", "Zeroshot")
-        .env("GIT_AUTHOR_EMAIL", "eval@zeroshot.invalid")
-        .env("GIT_COMMITTER_NAME", "Zeroshot")
-        .env("GIT_COMMITTER_EMAIL", "eval@zeroshot.invalid")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {arguments:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
-}
-
-#[tokio::test]
-async fn a_branch_named_arm_is_resolved_once_to_the_same_revision() {
-    let workspace = TempDir::new().unwrap();
-    git(
-        workspace.path(),
-        &["init", "--quiet", "--initial-branch=main"],
-    );
-    fs::write(workspace.path().join("README.md"), "eval fixture\n").unwrap();
-    git(workspace.path(), &["add", "README.md"]);
-    git(
-        workspace.path(),
-        &["commit", "--quiet", "-m", "eval fixture"],
-    );
-    git(workspace.path(), &["branch", "candidate"]);
-    let expected = git(workspace.path(), &["rev-parse", "candidate^{commit}"]);
-    let expected = expected.trim();
-
+#[test]
+fn a_branch_named_arm_is_refused_because_no_git_runs_to_resolve_it() {
     let mut evaluation = document("alpha");
     evaluation.arms[0].head = "candidate".to_owned();
-    let source = super::config::pin_arm_source(workspace.path(), &evaluation, &evaluation.arms[0])
-        .await
-        .unwrap();
-    assert_eq!(source.branch, None, "the branch name is never submitted");
-    assert_eq!(
-        source.revision.as_ref().map(|revision| revision.as_str()),
-        Some(expected)
-    );
-    let first = source.revision.clone();
-
-    git(workspace.path(), &["checkout", "--quiet", "candidate"]);
-    fs::write(workspace.path().join("README.md"), "moved\n").unwrap();
-    git(workspace.path(), &["add", "README.md"]);
-    git(
-        workspace.path(),
-        &["commit", "--quiet", "-m", "move candidate"],
-    );
-    let moved = super::config::pin_arm_source(workspace.path(), &evaluation, &evaluation.arms[0])
-        .await
-        .unwrap();
-    assert_ne!(
-        moved.revision, first,
-        "a fresh run resolves the branch again"
-    );
-    assert_eq!(first, source.revision);
-}
-
-#[tokio::test]
-async fn an_unresolvable_branch_is_refused_instead_of_sent_as_a_name() {
-    let workspace = TempDir::new().unwrap();
-    git(
-        workspace.path(),
-        &["init", "--quiet", "--initial-branch=main"],
-    );
-    let mut evaluation = document("alpha");
-    evaluation.arms[0].head = "no-such-branch".to_owned();
-    let error = super::config::pin_arm_source(workspace.path(), &evaluation, &evaluation.arms[0])
-        .await
-        .unwrap_err();
+    let error = super::config::arm_source(&evaluation, &evaluation.arms[0]).unwrap_err();
     assert!(
-        matches!(&error, EvalError::Invalid(message)
-            if message.contains("cannot resolve head branch \"no-such-branch\"")),
+        matches!(&error, EvalError::Invalid(message) if message.contains("does not run Git")),
         "{error:?}"
     );
 }
@@ -605,136 +531,6 @@ fn a_composed_branch_name_that_is_too_long_names_the_length_it_must_fit() {
     );
     assert!(message.contains("shorten"), "{message}");
     assert!(!message.contains("--stamp"), "{message}");
-}
-
-/// The workspace of an eval fixture: a checkout whose `origin` is a bare repository beside it.
-fn fixture_checkout() -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
-    let fixture = TempDir::new().unwrap();
-    let checkout = fixture.path().join("checkout");
-    let origin = fixture.path().join("origin.git");
-    fs::create_dir(&checkout).unwrap();
-    git(&checkout, &["init", "--quiet", "--initial-branch=main"]);
-    git(
-        &checkout,
-        &["init", "--quiet", "--bare", origin.to_str().unwrap()],
-    );
-    git(
-        &checkout,
-        &["remote", "add", "origin", origin.to_str().unwrap()],
-    );
-    fs::write(checkout.join("README.md"), "eval fixture\n").unwrap();
-    git(&checkout, &["add", "README.md"]);
-    git(&checkout, &["commit", "--quiet", "-m", "eval fixture"]);
-    (fixture, checkout, origin)
-}
-
-fn remote_branches(workspace: &std::path::Path) -> Vec<String> {
-    git(workspace, &["ls-remote", "--heads", "origin"])
-        .lines()
-        .filter_map(|line| line.split_whitespace().nth(1))
-        .map(str::to_owned)
-        .collect()
-}
-
-#[tokio::test]
-async fn a_sample_branch_is_created_at_the_pinned_revision_and_never_moved() {
-    use openengine_cluster_protocol::SourceRevisionId;
-
-    let (_fixture, workspace, _origin) = fixture_checkout();
-    let evaluation = document("alpha");
-    let pinned = git(&workspace, &["rev-parse", "HEAD^{commit}"]);
-    let revision = SourceRevisionId::new(pinned.trim()).unwrap();
-    let branch = super::config::sample_target_branch(&evaluation, "stamp", "baseline", 0).unwrap();
-
-    super::config::ensure_sample_branch(&workspace, &evaluation, &branch, &revision)
-        .await
-        .expect("a fresh sample branch");
-    assert_eq!(
-        remote_branches(&workspace),
-        [format!("refs/heads/{}", branch.as_str())]
-    );
-
-    // A resumed stamp, and a sample measured again, reuse the branch they created.
-    super::config::ensure_sample_branch(&workspace, &evaluation, &branch, &revision)
-        .await
-        .expect("an existing sample branch at the pinned revision");
-    assert_eq!(remote_branches(&workspace).len(), 1);
-
-    // Work that another measurement delivered onto the branch is never replaced by this one.
-    fs::write(workspace.join("delivered.txt"), "another sample\n").unwrap();
-    git(&workspace, &["add", "delivered.txt"]);
-    git(&workspace, &["commit", "--quiet", "-m", "another sample"]);
-    let foreign = git(&workspace, &["rev-parse", "HEAD^{commit}"]);
-    git(
-        &workspace,
-        &[
-            "push",
-            "--quiet",
-            "origin",
-            &format!("HEAD:refs/heads/{}", branch.as_str()),
-        ],
-    );
-    let error = super::config::ensure_sample_branch(&workspace, &evaluation, &branch, &revision)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&error, EvalError::Invalid(message)
-            if message.contains(foreign.trim())
-                && message.contains(revision.as_str())
-                && message.contains(&format!("git push origin --delete {}", branch.as_str()))),
-        "{error:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_sample_branch_needs_a_readable_origin() {
-    use openengine_cluster_protocol::SourceRevisionId;
-
-    let (_fixture, workspace, origin) = fixture_checkout();
-    let evaluation = document("alpha");
-    let pinned = git(&workspace, &["rev-parse", "HEAD^{commit}"]);
-    let revision = SourceRevisionId::new(pinned.trim()).unwrap();
-    let branch = super::config::sample_target_branch(&evaluation, "stamp", "baseline", 0).unwrap();
-
-    git(&workspace, &["remote", "remove", "origin"]);
-    fs::remove_dir_all(&origin).unwrap();
-    let error = super::config::ensure_sample_branch(&workspace, &evaluation, &branch, &revision)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&error, EvalError::Invalid(message)
-            if message.contains("cannot read origin for sample target branch")
-                && message.contains(branch.as_str())),
-        "{error:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_refused_push_reports_the_branch_it_could_not_create() {
-    use openengine_cluster_protocol::SourceRevisionId;
-
-    let (_fixture, workspace, origin) = fixture_checkout();
-    let evaluation = document("alpha");
-    let pinned = git(&workspace, &["rev-parse", "HEAD^{commit}"]);
-    let revision = SourceRevisionId::new(pinned.trim()).unwrap();
-    let branch = super::config::sample_target_branch(&evaluation, "stamp", "baseline", 0).unwrap();
-
-    // A file where the new reference needs a directory makes the remote refuse it, which is how a
-    // protected or read-only remote fails, without a hook that only some platforms would run.
-    let blocked = origin.join("refs/heads/eval/alpha/baseline");
-    fs::create_dir_all(blocked.parent().unwrap()).unwrap();
-    fs::write(&blocked, "refused\n").unwrap();
-
-    let error = super::config::ensure_sample_branch(&workspace, &evaluation, &branch, &revision)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&error, EvalError::Invalid(message)
-            if message.contains("cannot create sample target branch")
-                && message.contains(branch.as_str())
-                && message.contains("on origin")),
-        "{error:?}"
-    );
 }
 
 fn stage<'a>(arm: &'a str, sample: u32, stage: super::run::RunStage) -> super::run::StageId<'a> {
@@ -1007,6 +803,7 @@ fn record_sample(stamp: &std::path::Path, recorded: RecordedSample<'_>) {
                 reason: String::new(),
             })
             .collect(),
+        attempts: Vec::new(),
         reason: None,
     };
     write_json(
@@ -1025,7 +822,10 @@ fn succeeded(
     super::run::SampleResult {
         run_id: run_id.to_owned(),
         status: super::run::SampleStatus::Succeeded,
-        output: Some(json!({"patch": "diff --git a/x b/x"})),
+        output: Some(json!({
+            "headRevision": "2222222222222222222222222222222222222222",
+            "pullRequestId": "7",
+        })),
         reason: None,
         duration_ms,
         usage,
@@ -1355,6 +1155,7 @@ fn the_median_of_an_even_measured_population_averages_the_two_middle_values() {
         .iter()
         .enumerate()
         .map(|(index, duration)| super::run::SampleSummary {
+            unmeasured: Vec::new(),
             arm: "baseline".to_owned(),
             sample: index as u32,
             run_id: format!("run-{index}"),
@@ -1820,6 +1621,9 @@ fn a_catalog_grouped_by_provider_prices_the_model_the_eval_maps() {
     let prices = super::pricing::PricingSnapshot {
         source: "https://mirror.example/api.json".to_owned(),
         fetched_at: 1,
+        resolved: Default::default(),
+        ambiguous: Default::default(),
+        error: None,
         models: priced,
     };
     let evaluation = priced_document("alpha", 1, Some(json!({"gpt-6.1-sol": "acme/one"})));
@@ -1857,7 +1661,7 @@ fn an_arm_that_cannot_be_priced_names_the_reason_it_cannot() {
     assert_eq!(summary.arms[0].model, None);
     let report = super::run::report(&summary);
     assert!(
-        report.contains("names no model, so its run-wide usage cannot be priced"),
+        report.contains("has no model-bearing node, so its run-wide usage cannot be priced"),
         "{report}"
     );
 
@@ -1883,7 +1687,10 @@ fn an_arm_that_cannot_be_priced_names_the_reason_it_cannot() {
     assert_eq!(summary.arms[0].model, None);
     let report = super::run::report(&summary);
     assert!(
-        report.contains("runs 2 models, so no single price describes its run-wide usage"),
+        report.contains(
+            "ran 2 `(provider, model)` pairs, so no single price describes its run-wide \
+             usage"
+        ),
         "{report}"
     );
 }
@@ -1908,391 +1715,15 @@ fn an_arm_whose_usage_is_never_complete_names_that_reason() {
     assert_eq!(summary.arms[0].models, 1, "the arm still names its model");
     let report = super::run::report(&summary);
     assert!(
-        report.contains("recorded no complete run-wide usage, so its cost is unmeasured"),
+        report.contains(
+            "recorded no complete run-wide usage (`usage.complete: false`), so its cost is \
+             unmeasured"
+        ),
         "{report}"
     );
     assert!(
         report.contains("recorded no complete run-wide usage, so its tokens are unmeasured"),
         "{report}"
-    );
-}
-
-#[tokio::test]
-async fn a_sample_is_judged_on_its_own_change_though_its_delivery_merged_the_target() {
-    let workspace = TempDir::new().unwrap();
-    git(
-        workspace.path(),
-        &["init", "--quiet", "--initial-branch=main"],
-    );
-    fs::write(workspace.path().join("base.txt"), "base\n").unwrap();
-    git(workspace.path(), &["add", "base.txt"]);
-    git(workspace.path(), &["commit", "--quiet", "-m", "base"]);
-    let base = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-
-    // The target moves on after the sample was pinned to `base`.
-    git(workspace.path(), &["checkout", "--quiet", "-b", "target"]);
-    fs::write(workspace.path().join("target.txt"), "target\n").unwrap();
-    git(workspace.path(), &["add", "target.txt"]);
-    git(
-        workspace.path(),
-        &["commit", "--quiet", "-m", "target work"],
-    );
-    let target = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-
-    // The sample delivers its own commit and then integrates the target, which is somebody else's
-    // work and must not enter the diff its judge reads.
-    git(
-        workspace.path(),
-        &["checkout", "--quiet", "-b", "sample", &base],
-    );
-    fs::write(workspace.path().join("sample.txt"), "sample\n").unwrap();
-    git(workspace.path(), &["add", "sample.txt"]);
-    git(
-        workspace.path(),
-        &["commit", "--quiet", "-m", "sample work"],
-    );
-    let delivered = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-    git(
-        workspace.path(),
-        &["merge", "--quiet", "--no-edit", "target"],
-    );
-    let head = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-
-    let diff = super::diff::delivered_diff(
-        workspace.path(),
-        &base,
-        &json!({"headRevision": head, "pullRequestId": "7"}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(diff.base, base, "the diff begins at the sample's own pin");
-    assert_eq!(
-        diff.tip, delivered,
-        "the diff ends at the sample's own commit, not at the merge that integrated the target"
-    );
-    assert_eq!(diff.merged, vec![target]);
-    assert!(diff.patch.contains("sample.txt"));
-    assert!(
-        !diff.patch.contains("target.txt"),
-        "the target's work must not be graded as this sample's change"
-    );
-}
-
-#[tokio::test]
-async fn a_change_larger_than_a_revision_name_is_still_read_as_a_patch() {
-    let workspace = TempDir::new().unwrap();
-    git(
-        workspace.path(),
-        &["init", "--quiet", "--initial-branch=main"],
-    );
-    fs::write(workspace.path().join("base.txt"), "base\n").unwrap();
-    git(workspace.path(), &["add", "base.txt"]);
-    git(workspace.path(), &["commit", "--quiet", "-m", "base"]);
-    let base = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-
-    // The pin budget bounds a revision name, and a real change is routinely larger than one.
-    let body = "the sample wrote this line\n".repeat(4096);
-    fs::write(workspace.path().join("large.txt"), &body).unwrap();
-    git(workspace.path(), &["add", "large.txt"]);
-    git(
-        workspace.path(),
-        &["commit", "--quiet", "-m", "large change"],
-    );
-    let head = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-
-    let diff = super::diff::delivered_diff(
-        workspace.path(),
-        &base,
-        &json!({"headRevision": head, "pullRequestId": "3"}),
-    )
-    .await
-    .unwrap();
-    assert!(
-        diff.patch.len() > 90 * 1024,
-        "a change of {} bytes is read whole instead of being refused as too much output",
-        body.len()
-    );
-    assert!(diff.patch.contains("large.txt"));
-}
-
-#[tokio::test]
-async fn a_sample_whose_head_cannot_be_resolved_names_the_revision_it_could_not_read() {
-    let workspace = TempDir::new().unwrap();
-    git(
-        workspace.path(),
-        &["init", "--quiet", "--initial-branch=main"],
-    );
-    fs::write(workspace.path().join("base.txt"), "base\n").unwrap();
-    git(workspace.path(), &["add", "base.txt"]);
-    git(workspace.path(), &["commit", "--quiet", "-m", "base"]);
-    let base = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-    let head = "c".repeat(40);
-
-    let problem = super::diff::delivered_diff(
-        workspace.path(),
-        &base,
-        &json!({"headRevision": head, "pullRequestId": "12"}),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(problem.base, base);
-    assert_eq!(problem.tip, None, "an unreadable head has no diff tip");
-    let placeholder = problem.placeholder();
-    assert!(placeholder.starts_with("no evidence: "), "{placeholder}");
-    assert!(
-        placeholder.contains(&head),
-        "the placeholder names the revision that could not be read: {placeholder}"
-    );
-}
-
-#[tokio::test]
-async fn a_declared_diff_is_the_change_its_judge_reads() {
-    let workspace = TempDir::new().unwrap();
-    let base = "a".repeat(40);
-    let patch = "diff --git a/sample.txt b/sample.txt\nnew file mode 100644\n--- /dev/null\n+++ b/sample.txt\n@@ -0,0 +1 @@\n+delivered\n";
-
-    let diff = super::diff::delivered_diff(workspace.path(), &base, &json!({"patch": patch}))
-        .await
-        .unwrap();
-    assert_eq!(
-        diff.patch, patch,
-        "a declared patch is already the change and reaches the judge verbatim"
-    );
-    assert_eq!(diff.base, base);
-    assert_eq!(
-        diff.tip, base,
-        "a declared patch names no delivery revision, so the judge stays on the pin"
-    );
-    assert!(diff.merged.is_empty());
-}
-
-#[tokio::test]
-async fn a_declared_patch_that_is_not_a_unified_diff_is_no_evidence() {
-    let workspace = TempDir::new().unwrap();
-    let base = "b".repeat(40);
-
-    let empty = super::diff::delivered_diff(workspace.path(), &base, &json!({"patch": "  "}))
-        .await
-        .unwrap_err();
-    assert_eq!(empty.base, base);
-    assert_eq!(empty.tip, Some(base.clone()));
-    assert!(empty.placeholder().starts_with("no evidence: "));
-    assert!(
-        empty.placeholder().contains("empty"),
-        "an empty declared patch says why: {}",
-        empty.placeholder()
-    );
-
-    let legacy = super::diff::delivered_diff(workspace.path(), &base, &json!({"patch": "legacy"}))
-        .await
-        .unwrap_err();
-    assert!(
-        legacy.placeholder().starts_with("no evidence: "),
-        "{}",
-        legacy.placeholder()
-    );
-    assert!(
-        legacy.placeholder().contains("does not begin with"),
-        "a patch that is not a unified diff says so: {}",
-        legacy.placeholder()
-    );
-    assert!(
-        legacy.placeholder().contains("diff --git"),
-        "{}",
-        legacy.placeholder()
-    );
-
-    // Neither a patch nor a receipt: the placeholder names the missing head, not an empty change.
-    let absent = super::diff::delivered_diff(workspace.path(), &base, &json!({}))
-        .await
-        .unwrap_err();
-    assert_eq!(absent.tip, None);
-    assert!(
-        absent
-            .placeholder()
-            .contains("names no delivered head revision"),
-        "{}",
-        absent.placeholder()
-    );
-}
-
-#[tokio::test]
-async fn two_arms_diff_from_their_own_pins_and_never_share_a_change() {
-    let workspace = TempDir::new().unwrap();
-    git(
-        workspace.path(),
-        &["init", "--quiet", "--initial-branch=main"],
-    );
-    fs::write(workspace.path().join("base.txt"), "base\n").unwrap();
-    git(workspace.path(), &["add", "base.txt"]);
-    git(workspace.path(), &["commit", "--quiet", "-m", "base"]);
-    let root = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-
-    // Each arm is pinned to a commit of its own and delivers one file that no other arm wrote.
-    git(workspace.path(), &["checkout", "--quiet", "-b", "baseline"]);
-    fs::write(workspace.path().join("baseline.txt"), "baseline\n").unwrap();
-    git(workspace.path(), &["add", "baseline.txt"]);
-    git(
-        workspace.path(),
-        &["commit", "--quiet", "-m", "baseline pin"],
-    );
-    let baseline_base = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-    fs::write(
-        workspace.path().join("baseline-change.txt"),
-        "baseline change\n",
-    )
-    .unwrap();
-    git(workspace.path(), &["add", "baseline-change.txt"]);
-    git(
-        workspace.path(),
-        &["commit", "--quiet", "-m", "baseline change"],
-    );
-    let baseline_head = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-
-    git(
-        workspace.path(),
-        &["checkout", "--quiet", "-b", "candidate", &root],
-    );
-    fs::write(workspace.path().join("candidate.txt"), "candidate\n").unwrap();
-    git(workspace.path(), &["add", "candidate.txt"]);
-    git(
-        workspace.path(),
-        &["commit", "--quiet", "-m", "candidate pin"],
-    );
-    let candidate_base = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-    fs::write(
-        workspace.path().join("candidate-change.txt"),
-        "candidate change\n",
-    )
-    .unwrap();
-    git(workspace.path(), &["add", "candidate-change.txt"]);
-    git(
-        workspace.path(),
-        &["commit", "--quiet", "-m", "candidate change"],
-    );
-    let candidate_head = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-
-    let baseline = super::diff::delivered_diff(
-        workspace.path(),
-        &baseline_base,
-        &json!({"headRevision": baseline_head}),
-    )
-    .await
-    .unwrap();
-    let candidate = super::diff::delivered_diff(
-        workspace.path(),
-        &candidate_base,
-        &json!({"headRevision": candidate_head}),
-    )
-    .await
-    .unwrap();
-
-    assert_ne!(
-        baseline.patch, candidate.patch,
-        "two arms never share a diff"
-    );
-    assert_eq!(
-        baseline.base, baseline_base,
-        "each diff starts at its own pin"
-    );
-    assert_eq!(baseline.tip, baseline_head);
-    assert_eq!(
-        candidate.base, candidate_base,
-        "each diff starts at its own pin"
-    );
-    assert_eq!(candidate.tip, candidate_head);
-    assert!(baseline.patch.contains("baseline-change.txt"));
-    assert!(
-        !baseline.patch.contains("candidate-change.txt")
-            && !baseline.patch.contains("candidate.txt"),
-        "the baseline judge never reads the candidate's change or pin"
-    );
-    assert!(candidate.patch.contains("candidate-change.txt"));
-    assert!(
-        !candidate.patch.contains("baseline-change.txt")
-            && !candidate.patch.contains("baseline.txt"),
-        "the candidate judge never reads the baseline's change or pin"
-    );
-}
-
-#[tokio::test]
-async fn a_base_that_is_not_an_ancestor_of_the_head_is_no_evidence() {
-    let workspace = TempDir::new().unwrap();
-    git(
-        workspace.path(),
-        &["init", "--quiet", "--initial-branch=main"],
-    );
-    fs::write(workspace.path().join("base.txt"), "base\n").unwrap();
-    git(workspace.path(), &["add", "base.txt"]);
-    git(workspace.path(), &["commit", "--quiet", "-m", "base"]);
-    let root = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-
-    // The sample was pinned to a commit on another line of history than the one it delivered.
-    git(
-        workspace.path(),
-        &["checkout", "--quiet", "-b", "unrelated", &root],
-    );
-    fs::write(workspace.path().join("unrelated.txt"), "unrelated\n").unwrap();
-    git(workspace.path(), &["add", "unrelated.txt"]);
-    git(
-        workspace.path(),
-        &["commit", "--quiet", "-m", "unrelated work"],
-    );
-    let base = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-
-    git(
-        workspace.path(),
-        &["checkout", "--quiet", "--detach", &root],
-    );
-    fs::write(workspace.path().join("change.txt"), "delivered\n").unwrap();
-    git(workspace.path(), &["add", "change.txt"]);
-    git(
-        workspace.path(),
-        &["commit", "--quiet", "-m", "delivered work"],
-    );
-    let head = git(workspace.path(), &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-
-    let problem =
-        super::diff::delivered_diff(workspace.path(), &base, &json!({"headRevision": head}))
-            .await
-            .unwrap_err();
-    assert_eq!(problem.base, base);
-    assert_eq!(problem.tip, Some(head.clone()));
-    let placeholder = problem.placeholder();
-    assert!(placeholder.starts_with("no evidence: "), "{placeholder}");
-    assert!(
-        placeholder.contains(&base) && placeholder.contains(&head),
-        "the placeholder names both revisions it could not connect: {placeholder}"
     );
 }
 
@@ -2306,6 +1737,7 @@ fn a_pass_that_reports_missing_evidence_is_downgraded_once() {
                        npm registry is unreachable from this runtime";
     let mut judge = JudgeResult {
         run_id: "judge".to_owned(),
+        attempts: Vec::new(),
         status: SampleStatus::Succeeded,
         verdicts: vec![
             Verdict {
@@ -2321,7 +1753,7 @@ fn a_pass_that_reports_missing_evidence_is_downgraded_once() {
             Verdict {
                 id: "style".to_owned(),
                 pass: false,
-                reason: "no evidence: the patch is empty".to_owned(),
+                reason: "no evidence: the sample delivered nothing".to_owned(),
             },
             Verdict {
                 id: "lint".to_owned(),
@@ -2345,7 +1777,7 @@ fn a_pass_that_reports_missing_evidence_is_downgraded_once() {
     assert!(judge.verdicts[1].pass, "an evidenced pass is left alone");
     assert_eq!(judge.verdicts[1].reason, "the new test covers the change");
     assert_eq!(
-        judge.verdicts[2].reason, "no evidence: the patch is empty",
+        judge.verdicts[2].reason, "no evidence: the sample delivered nothing",
         "a failed verdict is never prefixed again"
     );
     assert!(
@@ -2366,106 +1798,359 @@ fn a_pass_that_reports_missing_evidence_is_downgraded_once() {
 }
 
 #[test]
-fn the_report_names_each_delivery_and_the_placeholder_its_judge_read() {
-    use super::run::{
-        Delivery, DiffRecord, JUDGE_DIFF_ARTIFACT, JUDGE_DIRECTORY, sample_directory, write_json,
-    };
-
-    let evaluation = judged_document("alpha", 1, json!([{"id": "quality", "weight": 1.0}]));
-    let stamp = TempDir::new().unwrap();
-    let mut delivered = succeeded("run-delivered", None, None);
-    delivered.output = Some(json!({
-        "headRevision": "d".repeat(40),
-        "pullRequestId": "7",
-        "links": {
-            "url": "https://example.test/acme/project/pull/7",
-            "commitUrl": "https://example.test/acme/project/commit/d"
-        }
-    }));
-    record_sample(
-        stamp.path(),
-        RecordedSample {
-            arm: "baseline",
-            sample: 0,
-            result: delivered,
-            verdicts: &[("quality", true)],
+fn a_catalog_prices_the_arms_own_provider_and_names_an_identifier_no_provider_it_ran_offers() {
+    let catalog = json!({
+        "solo": {"models": {"unique-model": {"cost": {"input": 1.0, "output": 2.0}}}},
+        "opencode": {
+            "models": {"shared-model": {"cost": {"input": 0.12, "output": 0.48, "cache_read": 0.0024}}}
         },
+        "other": {"models": {"shared-model": {"cost": {"input": 0.5, "output": 1.0}}}},
+        "alpha": {"models": {"both-model": {"cost": {"input": 2.0, "output": 3.0}}}},
+        "beta": {"models": {"both-model": {"cost": {"input": 4.0, "output": 5.0}}}},
+    });
+    let overrides = std::collections::BTreeMap::from([(
+        "alias".to_owned(),
+        "opencode/shared-model".to_owned(),
+    )]);
+    let pairs = std::collections::BTreeSet::from([
+        ("solo".to_owned(), "unique-model".to_owned()),
+        ("opencode".to_owned(), "shared-model".to_owned()),
+        ("alpha".to_owned(), "both-model".to_owned()),
+        ("beta".to_owned(), "both-model".to_owned()),
+        ("noprovider".to_owned(), "both-model".to_owned()),
+        ("noprovider".to_owned(), "alias".to_owned()),
+        ("noprovider".to_owned(), "missing-model".to_owned()),
+    ]);
+    let priced =
+        super::pricing::resolve(catalog.to_string().as_bytes(), &overrides, &pairs).unwrap();
+    assert_eq!(
+        priced
+            .resolved
+            .get("opencode/shared-model")
+            .map(String::as_str),
+        Some("opencode/shared-model"),
+        "the arm's own provider prices the model it actually ran, though another provider also lists it"
     );
-    let placeholder = "no evidence: the sample's output names no delivered head revision";
-    let directory = sample_directory(stamp.path(), "baseline", 0);
-    write_json(
-        &directory.join(JUDGE_DIRECTORY).join(JUDGE_DIFF_ARTIFACT),
-        &DiffRecord {
-            delivery: Delivery {
-                head_revision: Some("d".repeat(40)),
-                pull_request_id: Some("7".to_owned()),
-                url: Some("https://example.test/acme/project/pull/7".to_owned()),
-                commit_url: Some("https://example.test/acme/project/commit/d".to_owned()),
-                base_revision: Some("a".repeat(40)),
-                tip_revision: None,
-                problem: Some(placeholder.to_owned()),
-                ..Delivery::default()
-            },
-            patch: placeholder.to_owned(),
-        },
+    assert_eq!(
+        priced.resolved.get("solo/unique-model").map(String::as_str),
+        Some("solo/unique-model"),
+        "an identifier the catalog prices once is resolved and priced"
+    );
+    assert_eq!(
+        priced.models.get("solo/unique-model"),
+        Some(&super::pricing::ModelPrice {
+            input: 1.0,
+            output: 2.0,
+            cache_read: None,
+            cache_write: None,
+        })
+    );
+    assert_eq!(
+        priced.resolved.get("alpha/both-model").map(String::as_str),
+        Some("alpha/both-model"),
+        "each arm running the identifier is priced at the provider it ran"
+    );
+    assert_eq!(
+        priced.resolved.get("beta/both-model").map(String::as_str),
+        Some("beta/both-model")
+    );
+    assert_eq!(
+        priced
+            .models
+            .get("beta/both-model")
+            .map(|price| price.input),
+        Some(4.0),
+        "the second provider's rate is recorded, not the first arm's"
+    );
+    assert_eq!(
+        priced.ambiguous.get("noprovider/both-model"),
+        Some(&vec![
+            "alpha/both-model".to_owned(),
+            "beta/both-model".to_owned()
+        ]),
+        "a pair whose own provider does not price the identifier is named, never guessed"
+    );
+    assert_eq!(
+        priced.resolved.get("noprovider/alias").map(String::as_str),
+        Some("opencode/shared-model"),
+        "the document's map is the override and wins over the ambiguity"
+    );
+    assert_eq!(
+        priced
+            .models
+            .keys()
+            .filter(|reference| reference.ends_with("shared-model"))
+            .collect::<Vec<_>>(),
+        vec!["opencode/shared-model"],
+        "only the reference the document's map declared is priced, never the other provider's"
+    );
+    assert!(
+        !priced.resolved.contains_key("noprovider/missing-model"),
+        "an identifier the catalog does not name stays unpriced"
+    );
+}
+
+#[test]
+fn the_judge_is_given_the_delivered_range_and_never_a_copied_change() {
+    let evaluation = judged_document("alpha", 1, json!([{"id": "quality"}]));
+    let input = super::run::judge_input(
+        &evaluation,
+        "/checkout",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     )
     .unwrap();
-    // An older stamp has no `judge/diff.json`, so its delivery is read back from the receipt in
-    // the sample's own output.
-    let mut legacy = succeeded("run-candidate", None, None);
-    legacy.output = Some(json!({"headRevision": "e".repeat(40)}));
-    record_sample(
-        stamp.path(),
-        RecordedSample {
-            arm: "candidate",
-            sample: 0,
-            result: legacy,
-            verdicts: &[("quality", true)],
-        },
-    );
-
-    let summary = reduce(&evaluation, stamp.path());
-    let baseline = &summary.samples[0];
-    let delivery = baseline.delivery.as_ref().expect("the recorded delivery");
-    assert_eq!(
-        delivery.head_revision.as_deref(),
-        Some("d".repeat(40).as_str())
-    );
-    assert_eq!(delivery.pull_request_id.as_deref(), Some("7"));
-    assert_eq!(
-        delivery.url.as_deref(),
-        Some("https://example.test/acme/project/pull/7")
-    );
-    assert_eq!(
-        delivery.base_revision.as_deref(),
-        Some("a".repeat(40).as_str())
-    );
-    assert_eq!(delivery.problem.as_deref(), Some(placeholder));
-    let legacy = summary.samples[1]
-        .delivery
-        .as_ref()
-        .expect("a stamp without a diff artifact keeps its recorded receipt");
-    assert_eq!(
-        legacy.head_revision.as_deref(),
-        Some("e".repeat(40).as_str())
-    );
-    assert_eq!(
-        legacy.base_revision, None,
-        "a receipt alone records no diff provenance"
-    );
-
-    let report = super::run::report(&summary);
-    let deliveries = report
-        .split("## Deliveries")
-        .nth(1)
-        .expect("the report has a deliveries section")
-        .split("## Verdicts")
-        .next()
-        .unwrap();
-    assert!(deliveries.contains("https://example.test/acme/project/pull/7"));
-    assert!(deliveries.contains(placeholder));
+    assert_eq!(input.repository, "/checkout");
+    assert_eq!(input.base_revision, "a".repeat(40));
+    assert_eq!(input.tip_revision, "b".repeat(40));
+    let encoded = serde_json::to_string(&input).unwrap();
     assert!(
-        deliveries.contains("| candidate | 0 | eeeeeeee"),
-        "the legacy sample's receipt is reported without diff columns it never recorded"
+        !encoded.contains("patch"),
+        "the input names the range instead of carrying the change: {encoded}"
+    );
+    assert!(encoded.contains("\"baseRevision\""));
+}
+
+#[test]
+fn a_verdict_reason_is_bounded_and_never_carries_pasted_output() {
+    let long = "x".repeat(super::run::MAX_REASON_CHARS + 50);
+    let pasted = "the gate passes\n\n diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new";
+    let mut judge = super::run::JudgeResult {
+        run_id: "judge".to_owned(),
+        verdicts: vec![
+            super::run::Verdict {
+                id: "quality".to_owned(),
+                pass: true,
+                reason: long,
+            },
+            super::run::Verdict {
+                id: "tests".to_owned(),
+                pass: true,
+                reason: pasted.to_owned(),
+            },
+            super::run::Verdict {
+                id: "docs".to_owned(),
+                pass: true,
+                reason: "honest but the run recorded no evidence of it".to_owned(),
+            },
+        ],
+        attempts: Vec::new(),
+        ..super::run::JudgeResult {
+            run_id: "judge".to_owned(),
+            status: super::run::SampleStatus::Succeeded,
+            verdicts: Vec::new(),
+            attempts: Vec::new(),
+            reason: None,
+        }
+    };
+    super::run::normalize_judge(&mut judge);
+    assert!(judge.verdicts[0].reason.chars().count() <= super::run::MAX_REASON_CHARS + 1);
+    assert!(judge.verdicts[1].reason.contains("[pasted output removed]"));
+    assert!(!judge.verdicts[1].reason.contains("@@"));
+    assert!(
+        judge.verdicts[2]
+            .reason
+            .starts_with(super::run::NO_EVIDENCE_PREFIX)
+    );
+    assert!(!judge.verdicts[2].pass, "missing evidence cannot pass");
+}
+
+#[test]
+fn a_command_criterion_is_unmeasured_and_named_per_arm() {
+    let evaluation = judged_document(
+        "alpha",
+        1,
+        json!([
+            {"id": "quality", "weight": 1.0},
+            {"id": "gate", "weight": 1.0, "command": "make test"}
+        ]),
+    );
+    let stamp = TempDir::new().unwrap();
+    for (arm, sample) in [("baseline", 0), ("candidate", 0)] {
+        record_sample(
+            stamp.path(),
+            RecordedSample {
+                arm,
+                sample,
+                result: succeeded("run", None, None),
+                verdicts: &[("quality", true)],
+            },
+        );
+    }
+    let summary = reduce(&evaluation, stamp.path());
+    assert_eq!(summary.arms[0].unmeasured, 1);
+    assert_eq!(
+        summary.samples[0].unmeasured.len(),
+        1,
+        "the platform recorded no measurement for the command criterion"
+    );
+    let unmeasured = &summary.samples[0].unmeasured[0];
+    assert_eq!(unmeasured.id, "gate");
+    assert!(
+        unmeasured
+            .reason
+            .starts_with(super::run::NO_EVIDENCE_PREFIX)
+    );
+    assert!(
+        unmeasured.reason.contains("not a capability"),
+        "{}",
+        unmeasured.reason
+    );
+    assert_eq!(
+        summary.arms[0].score,
+        Some(1.0),
+        "quality covers only the judged criteria, so the unmeasured gate neither passes nor fails"
+    );
+    let report = super::run::report(&summary);
+    assert!(report.contains("1 unmeasured criteria"), "{report}");
+    assert!(report.contains("`gate`"), "{report}");
+    assert!(report.contains("not a capability"), "{report}");
+}
+
+#[test]
+fn a_sample_with_no_delivered_range_reports_its_own_reason_for_an_unmeasured_criterion() {
+    let evaluation = judged_document("alpha", 1, json!([{"id": "quality", "weight": 1.0}]));
+    let stamp = TempDir::new().unwrap();
+    for (arm, sample) in [("baseline", 0), ("candidate", 0)] {
+        record_sample(
+            stamp.path(),
+            RecordedSample {
+                arm,
+                sample,
+                result: super::run::SampleResult {
+                    run_id: "run".to_owned(),
+                    status: super::run::SampleStatus::Succeeded,
+                    output: None,
+                    reason: None,
+                    duration_ms: None,
+                    usage: None,
+                },
+                verdicts: &[],
+            },
+        );
+    }
+    let summary = reduce(&evaluation, stamp.path());
+    assert_eq!(summary.arms[0].unmeasured, 1);
+    let unmeasured = &summary.samples[0].unmeasured[0];
+    assert_eq!(unmeasured.id, "quality");
+    let report = super::run::report(&summary);
+    assert!(
+        report.contains("the sample delivered no head revision"),
+        "the report repeats the reason the sample recorded: {report}"
+    );
+    assert!(
+        !report.contains("gate commands"),
+        "a missing delivery is never explained as an unrun command: {report}"
+    );
+}
+
+#[test]
+fn one_identifier_under_two_providers_is_priced_at_each_arms_own_rate() {
+    let mut evaluation = priced_document("alpha", 1, None);
+    for (arm, provider) in evaluation.arms.iter_mut().zip(["alpha", "beta"]) {
+        arm.runtime.provider = serde_json::from_value(json!(provider)).unwrap();
+    }
+    let stamp = TempDir::new().unwrap();
+    record_samples(
+        stamp.path(),
+        &[("baseline", &[10_000]), ("candidate", &[10_000])],
+        || Some(usage(10_000, 0)),
+    );
+    let prices = super::pricing::PricingSnapshot {
+        source: super::pricing::PRICING_SOURCE.to_owned(),
+        fetched_at: 1,
+        models: [
+            (
+                "alpha/gpt-6.1-sol".to_owned(),
+                super::pricing::ModelPrice {
+                    input: 1.0,
+                    output: 0.0,
+                    cache_read: None,
+                    cache_write: None,
+                },
+            ),
+            (
+                "beta/gpt-6.1-sol".to_owned(),
+                super::pricing::ModelPrice {
+                    input: 100.0,
+                    output: 0.0,
+                    cache_read: None,
+                    cache_write: None,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        resolved: [
+            (
+                "alpha/gpt-6.1-sol".to_owned(),
+                "alpha/gpt-6.1-sol".to_owned(),
+            ),
+            ("beta/gpt-6.1-sol".to_owned(), "beta/gpt-6.1-sol".to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        ambiguous: Default::default(),
+        error: None,
+    };
+    let summary = reduce_priced(&evaluation, stamp.path(), Some(&prices));
+    close(summary.arms[0].cost_usd_mean, 0.01);
+    close(summary.arms[1].cost_usd_mean, 1.0);
+}
+
+#[test]
+fn an_identifier_the_catalog_prices_twice_is_named_instead_of_costed() {
+    let evaluation = priced_document("alpha", 1, None);
+    let stamp = TempDir::new().unwrap();
+    record_samples(
+        stamp.path(),
+        &[("baseline", &[10_000]), ("candidate", &[10_000])],
+        || Some(usage(10_000, 0)),
+    );
+    let prices = super::pricing::PricingSnapshot {
+        source: super::pricing::PRICING_SOURCE.to_owned(),
+        fetched_at: 1,
+        models: Default::default(),
+        resolved: Default::default(),
+        ambiguous: [(
+            "openai/gpt-6.1-sol".to_owned(),
+            vec!["acme/one".to_owned(), "acme/two".to_owned()],
+        )]
+        .into_iter()
+        .collect(),
+        error: None,
+    };
+    let summary = reduce_priced(&evaluation, stamp.path(), Some(&prices));
+    assert_eq!(summary.arms[0].priced, 0);
+    let report = super::run::report(&summary);
+    assert!(
+        report.contains("prices under 2 providers and not under its own"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_failed_catalog_fetch_is_stated_instead_of_reporting_free_samples() {
+    let evaluation = priced_document("alpha", 1, None);
+    let stamp = TempDir::new().unwrap();
+    record_samples(
+        stamp.path(),
+        &[("baseline", &[10_000]), ("candidate", &[10_000])],
+        || Some(usage(10_000, 0)),
+    );
+    let prices = super::pricing::failed(
+        super::pricing::PRICING_SOURCE,
+        "the price catalog answered HTTP 503".to_owned(),
+    );
+    let summary = reduce_priced(&evaluation, stamp.path(), Some(&prices));
+    assert_eq!(summary.arms[0].priced, 0);
+    let report = super::run::report(&summary);
+    assert!(
+        report.contains("could not be read: the price catalog answered HTTP 503"),
+        "{report}"
+    );
+    assert!(
+        report.contains("cost and efficiency are unmeasured"),
+        "{report}"
     );
 }
