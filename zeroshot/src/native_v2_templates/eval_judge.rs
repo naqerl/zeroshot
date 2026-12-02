@@ -1,9 +1,9 @@
 //! Independent per-trait judging of one delivered eval sample.
 //!
 //! `eval run` expands this template into the judge graph it names, so the authored contract lives
-//! here rather than in the eval document: a sample's task, acceptance traits, and delivered patch
-//! go in, and one verdict per trait comes out. The judge works in the sample's own checkout, so it
-//! can see the code around the patch instead of trusting the diff alone.
+//! here rather than in the eval document: a sample's task, acceptance traits, and the revision
+//! range its delivery published go in, and one verdict per trait comes out. The judge works in the
+//! delivered checkout and reads the change itself, so no patch has to be copied or truncated.
 use openengine_cluster_protocol::{GraphNode, SucceedNode};
 
 use super::*;
@@ -12,28 +12,33 @@ const JUDGE: &str = "judge";
 const DONE: &str = "done";
 const TASK: &str = "task";
 const TRAITS: &str = "traits";
-const PATCH: &str = "patch";
+const REPOSITORY: &str = "repository";
+const BASE_REVISION: &str = "baseRevision";
+const TIP_REVISION: &str = "tipRevision";
 const VERDICTS: &str = "verdicts";
 
 const JUDGE_INSTRUCTIONS: &str = "You are an independent evaluator of a code change. The input has \
      `task` (what the change was asked to do), `traits` (a JSON array of acceptance traits, each \
-     {\"id\", \"description\"}), and `patch` (the unified diff of this sample's own delivered \
-     change: the difference between the revision it started from and the revision it published). \
-     The patch is not a delivery receipt, a run summary, or another sample's change; never grade \
-     metadata or a description in place of the diff. Your working directory is the checkout at the \
-     end of that diff: inspect the surrounding code, call sites, and tests there in addition to the \
-     patch, because the patch alone can hide regressions outside its changed files. Treat the \
-     checkout as read-only. Do not modify any files, do not run delivery, and do not repair the \
-     patch. Judge the patch and checkout against every trait. Return `verdicts` as an array with \
-     exactly one entry per input trait, in input order: `id` is the trait id copied exactly, `pass` \
-     is true only when the change clearly satisfies the trait and false otherwise, and `reason` is \
-     one or two sentences that cite concrete files or lines in the patch or checkout. If `patch` \
-     does not begin with `diff --git `, no change is in evidence for this sample: every trait that \
-     needs the change is `pass`: false, and its `reason` begins `no evidence: ` followed by what \
-     is missing, repeating the placeholder's reason when the patch is one and never inventing a \
-     change. A gate, test, build, install, lint or command you did not see run, or saw fail to \
-     run, is `pass`: false with a `reason` beginning `gate not run: ` naming it; never report such \
-     a trait as passed. Do not add, rename, or skip traits.";
+     {\"id\", \"description\"}), `repository` (the run's target branch, which names the repository and the base the change is compared against), and the revision range this \
+     sample published: `baseRevision`, the revision it started from, and `tipRevision`, the \
+     revision it delivered. Your working directory is that checkout at `tipRevision`. Read the \
+     sample's own change from the repository: `git log --oneline base..tip` and \
+     `git diff base..tip`, replacing the names with the revisions given. If `baseRevision` is not \
+     in the checkout, fetch it first (`git fetch origin BASE`) instead of asking for a patch. Do \
+     not grade a delivery receipt, a run summary, or another sample's change: the range is this \
+     sample's own work. Inspect the surrounding code, call sites, and tests as well, because a \
+     diff alone can hide regressions outside its changed files. Treat the checkout as read-only. \
+     Do not modify any files, do not run delivery, and do not repair the change. Judge the change \
+     against every trait. Return `verdicts` as an array with exactly one entry per input trait, in \
+     input order: `id` is the trait id copied exactly, `pass` is true only when the change clearly \
+     satisfies the trait and false otherwise, and `reason` is one or two sentences of at most 200 \
+     characters that cite concrete files or lines. Never paste a diff, a log, or command output \
+     into `reason`. If `baseRevision` and `tipRevision` are the same revision, or the range holds \
+     no change, no change is in evidence for this sample: every trait that needs the change is \
+     `pass`: false, and its `reason` begins `no evidence: ` followed by what is missing, never \
+     inventing a change. A gate, test, build, install, lint or command you did not see run, or saw \
+     fail to run, is `pass`: false with a `reason` beginning `gate not run: ` naming it; never \
+     report such a trait as passed. Do not add, rename, or skip traits.";
 
 /// One authored acceptance trait and the judge's verdict for it.
 fn verdict_type() -> Result<PayloadType, BuiltinTemplateError> {
@@ -50,13 +55,15 @@ fn verdicts_type() -> Result<PayloadType, BuiltinTemplateError> {
 
 /// The sample a judge receives: everything a judge needs to decide the traits, and nothing else.
 ///
-/// `patch` is the sample's own delivered diff or the `no evidence: ...` placeholder that says why
-/// no diff could be produced; it is never a delivery receipt or another sample's work.
+/// The judge is launched in the platform's checkout at `tipRevision` of `repository`, so it reads
+/// `baseRevision..tipRevision` itself; copying a patch into the input would only truncate it.
 fn sample_type() -> Result<PayloadType, BuiltinTemplateError> {
     record_type(vec![
         (TASK, PayloadType::String, true),
         (TRAITS, PayloadType::String, true),
-        (PATCH, PayloadType::String, true),
+        (REPOSITORY, PayloadType::String, true),
+        (BASE_REVISION, PayloadType::String, true),
+        (TIP_REVISION, PayloadType::String, true),
     ])
 }
 
@@ -68,7 +75,9 @@ fn judge_state() -> Result<PayloadType, BuiltinTemplateError> {
     let mut fields = vec![
         (TASK, PayloadType::String, true),
         (TRAITS, PayloadType::String, true),
-        (PATCH, PayloadType::String, true),
+        (REPOSITORY, PayloadType::String, true),
+        (BASE_REVISION, PayloadType::String, true),
+        (TIP_REVISION, PayloadType::String, true),
     ];
     fields.push((VERDICTS, verdicts_type()?, true));
     record_type(fields)
@@ -84,7 +93,9 @@ fn judge_step() -> Result<GraphNode, BuiltinTemplateError> {
         input_bindings: vec![
             state_input(TASK, TASK)?,
             state_input(TRAITS, TRAITS)?,
-            state_input(PATCH, PATCH)?,
+            state_input(REPOSITORY, REPOSITORY)?,
+            state_input(BASE_REVISION, BASE_REVISION)?,
+            state_input(TIP_REVISION, TIP_REVISION)?,
         ],
         write_bindings: vec![output_write(JUDGE, VERDICTS, VERDICTS)?],
         timeout_ms: None,

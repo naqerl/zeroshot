@@ -1066,7 +1066,7 @@ Commands:
   show    Show one eval document as JSON
   create  Store a self-contained eval JSON document
   clean   Remove a stored eval and the run bundles published for it
-  run     Run one stored eval&#39;s samples on its target and judge the delivered patches
+  run     Run one stored eval&#39;s samples on its target and judge the delivered changes
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1147,9 +1147,9 @@ Options:
   -h, --help
           Print help (see a summary with &#39;-h&#39;)</code></pre></section>
 <section id="zeroshot-eval-run"><h4><code>zeroshot eval run</code></h4>
-<pre><code>Run one stored eval&#39;s samples on its target and judge the delivered patches.
+<pre><code>Run one stored eval&#39;s samples on its target and judge the delivered changes.
 
-Every sample is delivered onto a branch of its own, named `eval/&lt;slug&gt;/&lt;arm&gt;/&lt;sample&gt;-&lt;stamp&gt;` and created at the arm&#39;s pinned revision before the sample is submitted. A sample therefore never integrates another sample&#39;s commits, and a stamp that stops halfway leaves each run it did measure on its own branch. Those branches outlive the stamp&#39;s bundle too, because the target&#39;s reviews reference them: delete a stamp&#39;s branches with `git push origin --delete` once its reviews are no longer needed.
+Every sample is delivered onto a branch of its own, named `eval/&lt;slug&gt;/&lt;arm&gt;/&lt;sample&gt;-&lt;stamp&gt;` and created by the target at the arm&#39;s pinned revision when it accepts the sample. A sample therefore never integrates another sample&#39;s commits, and a stamp that stops halfway leaves each run it did measure on its own branch. Those branches outlive the stamp&#39;s bundle too, because the target&#39;s reviews reference them: delete a stamp&#39;s branches with `git push origin --delete` once its reviews are no longer needed.
 
 Usage: zeroshot eval run [OPTIONS] &lt;SLUG&gt;
 
@@ -1187,7 +1187,7 @@ Commands:
   show    Show one eval document as JSON
   create  Store a self-contained eval JSON document
   clean   Remove a stored eval and the run bundles published for it
-  run     Run one stored eval&#39;s samples on its target and judge the delivered patches
+  run     Run one stored eval&#39;s samples on its target and judge the delivered changes
   help    Print this message or the help of the given subcommand(s)</code></pre></section>
 <section id="zeroshot-stack"><h3><code>zeroshot stack</code></h3>
 <pre><code>Validate, submit, and observe hosted stacks of dependent runs

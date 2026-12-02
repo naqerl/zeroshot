@@ -1,15 +1,19 @@
 //! Prices for the models an eval measured.
 //!
 //! Cost is priced from models.dev, the one catalog this crate knows, unless the eval names another
-//! source. An eval names the catalog entry for each runtime model identifier it uses, because a
-//! model identifier is opaque provider-owned text and never says which catalog entry prices it.
+//! source. A runtime model identifier is opaque provider-owned text, so the eval's own map from
+//! identifier to catalog reference is the only authority on how it is priced; a catalog entry whose
+//! identifier matches a model the eval left unmapped is only a fallback, and it is used only when it
+//! is unambiguous. An identifier the catalog prices under several providers is recorded as
+//! ambiguous and left unpriced, because picking one of those prices would invent the rate.
 //!
 //! The catalog is fetched once per stamp and recorded beside that stamp's evidence, with the source
-//! it came from and when it was fetched, so a resumed pass reports the prices the pass that measured
-//! the samples reported and never depends on the network again. A fetch that fails leaves cost
-//! unmeasured instead of failing the eval, and nothing is recorded, so a later pass tries again.
+//! it came from, when it was fetched and the rates it produced, so a resumed pass reports the prices
+//! the pass that measured the samples reported and never depends on the network again. A fetch that
+//! fails leaves cost unmeasured instead of failing the eval, and nothing is recorded, so a later
+//! pass tries again; the failure itself is recorded on the summary so the report can state it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
@@ -49,8 +53,28 @@ pub(crate) struct PricingSnapshot {
     pub source: String,
     /// When the prices were fetched, in Unix epoch milliseconds.
     pub fetched_at: u64,
-    /// One entry per catalog reference the eval named and the catalog priced.
+    /// One entry per catalog reference the eval priced.
+    #[serde(default)]
     pub models: BTreeMap<String, ModelPrice>,
+    /// The catalog reference each `(provider, model)` pair the eval ran resolved to, either
+    /// because the eval named it or because exactly one catalog entry carried that identifier.
+    ///
+    /// The pair is the key, not the identifier: two arms may run one identifier under different
+    /// providers, and each of those is a different rate.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolved: BTreeMap<String, String>,
+    /// The references the catalog stated for one pair's identifier, when more than one shared it.
+    ///
+    /// Nothing is priced from an ambiguous pair, so the report can name the candidates instead of
+    /// silently costing the sample at one of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ambiguous: BTreeMap<String, Vec<String>>,
+    /// Why the catalog could not be read, when it could not.
+    ///
+    /// A failed fetch records no prices, but it is not silent: the report states the failure rather
+    /// than presenting the missing cost as if no model had been named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A snapshot recorded before the source was kept came from the one catalog this crate knows.
@@ -65,6 +89,11 @@ impl PricingSnapshot {
     /// sample, and the report says the cost is unknown instead. A cache counter the provider
     /// reported is unknown when the catalog states no rate for it, because the tokens were billed
     /// at a rate this stamp did not record.
+    /// The reference this identifier is priced under, if exactly one catalog entry describes it.
+    pub(crate) fn reference(&self, pair: &str) -> Option<&str> {
+        self.resolved.get(pair).map(String::as_str)
+    }
+
     pub(crate) fn cost(&self, reference: &str, usage: &TokenUsage) -> Option<f64> {
         let price = self.models.get(reference)?;
         if !usage.complete {
@@ -94,10 +123,23 @@ fn counter(tokens: Option<TokenCount>, rate: Option<f64>) -> Option<f64> {
     }
 }
 
-/// Fetch the catalog and keep only the references this eval named.
+/// A catalog that could not be read, recorded so cost is reported as unknown for a stated reason.
+pub(crate) fn failed(source: &str, error: String) -> PricingSnapshot {
+    PricingSnapshot {
+        source: source.to_owned(),
+        fetched_at: now_millis(),
+        models: BTreeMap::new(),
+        resolved: BTreeMap::new(),
+        ambiguous: BTreeMap::new(),
+        error: Some(error),
+    }
+}
+
+/// Fetch the catalog and price the identifiers this eval measured.
 pub(crate) async fn fetch(
     source: &str,
-    models: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+    pairs: &BTreeSet<(String, String)>,
 ) -> Result<PricingSnapshot, String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(5))
@@ -119,12 +161,113 @@ pub(crate) async fn fetch(
         .await
         .map_err(|error| format!("could not read the price catalog: {}", describe(error)))?
         .ok_or_else(|| format!("the price catalog exceeds {MAX_CATALOG_BYTES} bytes"))?;
-    let models = parse_catalog(&body, models)?;
+    snapshot(source, &body, overrides, pairs)
+}
+
+/// Price a catalog document the caller already holds.
+///
+/// The fetch path and the offline seam share it, so one document produces one snapshot whether it
+/// arrived over HTTPS or from a fixture.
+pub(crate) fn snapshot(
+    source: &str,
+    body: &[u8],
+    overrides: &BTreeMap<String, String>,
+    pairs: &BTreeSet<(String, String)>,
+) -> Result<PricingSnapshot, String> {
+    let Resolved {
+        models,
+        resolved,
+        ambiguous,
+    } = resolve(body, overrides, pairs)?;
     Ok(PricingSnapshot {
         source: source.to_owned(),
         fetched_at: now_millis(),
         models,
+        resolved,
+        ambiguous,
+        error: None,
     })
+}
+
+/// The prices, resolutions and ambiguities one catalog document produced.
+pub(crate) struct Resolved {
+    pub(crate) models: BTreeMap<String, ModelPrice>,
+    pub(crate) resolved: BTreeMap<String, String>,
+    pub(crate) ambiguous: BTreeMap<String, Vec<String>>,
+}
+
+/// Price every `(provider, model)` pair, resolving it through the eval's map first and the catalog
+/// second.
+///
+/// The eval's map is the authority: a declared reference is priced as declared even when several
+/// catalog entries share the identifier. An undeclared pair is resolved by its provider first,
+/// because a model identifier is opaque and models.dev lists one identifier once per provider that
+/// offers it: only the provider the arm ran says which rate applies. A provider that does not offer
+/// the model falls back to a unique bare-identifier match, and only an unambiguous one is priced.
+pub(crate) fn resolve(
+    body: &[u8],
+    overrides: &BTreeMap<String, String>,
+    pairs: &BTreeSet<(String, String)>,
+) -> Result<Resolved, String> {
+    let catalog: BTreeMap<String, Value> = serde_json::from_slice(body)
+        .map_err(|error| format!("the price catalog is not a model map: {error}"))?;
+    let mut models = parse_catalog(body, overrides)?;
+    let mut resolved = BTreeMap::new();
+    let mut ambiguous = BTreeMap::new();
+    for (provider, model) in pairs {
+        let pair = format!("{provider}/{model}");
+        // The document's map names one reference for the identifier, and it prices every arm
+        // running that identifier the same way it was declared.
+        if let Some(reference) = overrides.get(model) {
+            if models.contains_key(reference) {
+                resolved.insert(pair, reference.clone());
+            }
+            continue;
+        }
+        let mut matches = catalog_prices(&catalog, model);
+        if let Some(price) = matches.remove(&pair) {
+            models.insert(pair.clone(), price);
+            resolved.insert(pair.clone(), pair);
+            continue;
+        }
+        match matches.len() {
+            0 => {}
+            1 => {
+                if let Some((reference, price)) = matches.into_iter().next() {
+                    models.insert(reference.clone(), price);
+                    resolved.insert(pair, reference);
+                }
+            }
+            _ => {
+                ambiguous.insert(pair, matches.into_keys().collect());
+            }
+        }
+    }
+    Ok(Resolved {
+        models,
+        resolved,
+        ambiguous,
+    })
+}
+
+/// Every `<provider>/<model>` reference whose model identifier is exactly `model`.
+///
+/// models.dev groups entries by provider, so one identifier may be priced once per provider that
+/// offers it; each of those is a different rate and none of them is more correct than another.
+fn catalog_prices(catalog: &BTreeMap<String, Value>, model: &str) -> BTreeMap<String, ModelPrice> {
+    let mut priced = BTreeMap::new();
+    for (provider, entries) in catalog {
+        let Some(entry) = entries.get("models").and_then(|models| models.get(model)) else {
+            continue;
+        };
+        let Ok(entry) = serde_json::from_value::<CatalogEntry>(entry.clone()) else {
+            continue;
+        };
+        if let Some(price) = entry.price() {
+            priced.insert(format!("{provider}/{model}"), price);
+        }
+    }
+    priced
 }
 
 /// Read the references this eval named out of one catalog document.

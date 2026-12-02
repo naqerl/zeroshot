@@ -13,11 +13,11 @@ pub(super) enum EvalCommand {
     /// The sample branches the runs delivered to live on the target, not in the bundle, so they
     /// survive this command.
     Clean(EvalSlugArgs),
-    /// Run one stored eval's samples on its target and judge the delivered patches.
+    /// Run one stored eval's samples on its target and judge the delivered changes.
     ///
     /// Every sample is delivered onto a branch of its own, named
-    /// `eval/<slug>/<arm>/<sample>-<stamp>` and created at the arm's pinned revision before the
-    /// sample is submitted. A sample therefore never integrates another sample's commits, and a
+    /// `eval/<slug>/<arm>/<sample>-<stamp>` and created by the target at the arm's pinned revision
+    /// when it accepts the sample. A sample therefore never integrates another sample's commits, and a
     /// stamp that stops halfway leaves each run it did measure on its own branch. Those branches
     /// outlive the stamp's bundle too, because the target's reviews reference them: delete a
     /// stamp's branches with `git push origin --delete` once its reviews are no longer needed.

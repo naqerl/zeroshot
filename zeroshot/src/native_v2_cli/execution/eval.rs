@@ -31,12 +31,11 @@ use crate::native_v2_cli::{
     RunCommand, RunGraph, RunInput, RunRuntime, RunSelection,
 };
 use crate::native_v2_eval::config;
-use crate::native_v2_eval::diff;
 use crate::native_v2_eval::run as artifacts;
 use crate::native_v2_eval::run::{
-    Delivery, DiffRecord, INPUT_ARTIFACT, JUDGE_DIFF_ARTIFACT, JUDGE_DIRECTORY,
-    JUDGE_INPUT_ARTIFACT, JUDGE_RESULT_ARTIFACT, JudgeResult, RESULT_ARTIFACT, ResumeJournal,
-    RunStage, SOURCE_ARTIFACT, SampleResult, SampleStatus,
+    Delivery, INPUT_ARTIFACT, JUDGE_DIRECTORY, JUDGE_INPUT_ARTIFACT, JUDGE_RESULT_ARTIFACT,
+    JudgeAttempt, JudgeResult, RESULT_ARTIFACT, ResumeJournal, RunStage, SOURCE_ARTIFACT,
+    SampleResult, SampleStatus,
 };
 use crate::native_v2_eval::{EvalArm, EvalDocument, EvalStore};
 
@@ -201,14 +200,14 @@ where
             .await
             .map_err(cli_error)?;
     }
-    // Resolve every branch-named arm exactly once, before any sample starts. Every sample and the
-    // judge reuse that revision, so a branch moving mid-run cannot split the comparison.
+    // An eval runs no Git and resolves no branch, so an arm is submitted at its exact commit and a
+    // branch-named head is refused before anything is dispatched or resolved on this machine.
     let mut sources = BTreeMap::new();
     for arm in &document.arms {
-        let source = config::pin_arm_source(&workspace, &document, arm)
-            .await
-            .map_err(cli_error)?;
-        sources.insert(arm.id.clone(), source);
+        sources.insert(
+            arm.id.clone(),
+            config::arm_source(&document, arm).map_err(cli_error)?,
+        );
     }
     // A pass continues the newest incomplete stamp unless the caller asked for a fresh one, so
     // `eval run` after a crash picks up where the evidence stopped instead of starting over.
@@ -439,7 +438,6 @@ where
 {
     /// Run every authored sample, stopping at the first detach request.
     async fn run(&mut self) -> Result<(), NativeV2CliError> {
-        self.prepare_sample_branches().await?;
         let document = self.document;
         for arm in &document.arms {
             let source = self.sources.get(&arm.id).cloned().ok_or_else(|| {
@@ -466,48 +464,6 @@ where
                 if self.interrupted {
                     return Ok(());
                 }
-            }
-        }
-        Ok(())
-    }
-
-    /// Create every branch this pass may still submit, before it submits anything.
-    ///
-    /// A branch that cannot be created, or that already holds another revision, has to stop the
-    /// pass before the first run is admitted: preparing it later would spend the earlier samples'
-    /// runs and their credentials on a pass that cannot finish. A sample whose succeeded result is
-    /// already recorded is the answer of this pass rather than work left to do, so its branch is
-    /// not touched again and a resumed pass leaves the remote alone for everything it reuses.
-    async fn prepare_sample_branches(&self) -> Result<(), NativeV2CliError> {
-        let document = self.document;
-        for arm in &document.arms {
-            let source = self.sources.get(&arm.id).ok_or_else(|| {
-                NativeV2CliError::Local(format!(
-                    "eval {:?} arm {:?} has no resolved source",
-                    document.slug, arm.id
-                ))
-            })?;
-            let revision = source.revision.as_ref().ok_or_else(|| {
-                NativeV2CliError::Local(format!(
-                    "eval {:?} arm {:?} is not pinned to a revision",
-                    document.slug, arm.id
-                ))
-            })?;
-            for index in 0..document.runs_per_arm {
-                let path =
-                    artifacts::sample_directory(self.stamp, &arm.id, index).join(RESULT_ARTIFACT);
-                let measured = artifacts::read_result::<SampleResult>(&path)
-                    .map_err(cli_error)?
-                    .is_some_and(|recorded| recorded.status == SampleStatus::Succeeded);
-                if measured {
-                    continue;
-                }
-                let branch =
-                    config::sample_target_branch(document, self.stamp_name, &arm.id, index)
-                        .map_err(cli_error)?;
-                config::ensure_sample_branch(self.workspace, document, &branch, revision)
-                    .await
-                    .map_err(cli_error)?;
             }
         }
         Ok(())
@@ -557,9 +513,10 @@ where
             // An earlier retry retired the result but stopped before admitting its replacement.
             retry = true;
         }
-        // The pass already created this sample's branch at the arm's pinned revision, so the
-        // sample only has to name it; the arm's own source stays branch-free because it is shared
-        // by every sample of the arm.
+        // The sample names the branch its platform-owned delivery targets. This pass creates no
+        // branch: the arm's own source stays branch-free because every sample of the arm shares it,
+        // and a hosted run creating and reporting its own delivery branch is a capability this
+        // eval still has to request (the report says so).
         let source = task
             .source
             .clone()
@@ -613,10 +570,9 @@ where
     fn retire_judge(&mut self, task: &SampleTask<'_>) -> Result<(), NativeV2CliError> {
         let directory = task.directory.join(JUDGE_DIRECTORY);
         // The input and the verdict both describe the failed sample's output. Keeping either for
-        // the replacement run would either judge the wrong patch or make the refreshed input look
+        // the replacement run would either judge the wrong range or make the refreshed input look
         // like conflicting evidence.
         let paths = [
-            directory.join(JUDGE_DIFF_ARTIFACT),
             directory.join(JUDGE_INPUT_ARTIFACT),
             directory.join(JUDGE_RESULT_ARTIFACT),
         ];
@@ -677,6 +633,22 @@ where
         };
         let judge_directory = task.directory.join(JUDGE_DIRECTORY);
         let path = judge_directory.join(JUDGE_RESULT_ARTIFACT);
+        if artifacts::judged_criteria(self.document).is_empty() {
+            // Every criterion is a command and this eval runs no command, so no judge is submitted.
+            // The reduction records each of those criteria as unmeasured.
+            let judge_result = JudgeResult {
+                run_id: String::new(),
+                status: SampleStatus::Failed,
+                verdicts: Vec::new(),
+                attempts: Vec::new(),
+                reason: Some(format!(
+                    "{}every scoring criterion is declared as a command this platform cannot run, \
+                     so the judge had no trait to decide",
+                    artifacts::NO_EVIDENCE_PREFIX
+                )),
+            };
+            return artifacts::write_json(&path, &judge_result).map_err(cli_error);
+        }
         let mut retry = false;
         let retired = self.journal.retired(&arm.id, index) == Some(RunStage::Judge);
         if let Some(recorded) = artifacts::read_result::<JudgeResult>(&path).map_err(cli_error)? {
@@ -694,6 +666,11 @@ where
             // An earlier retry retired the judge but stopped before admitting its replacement.
             retry = true;
         }
+        // The arm's submitted selector is the base the platform checked out. A delivery receipt
+        // names no base of its own, so a run that integrated the target before publishing is
+        // still recorded from the revision it started at rather than from a guessed merge base.
+        // `arm_source` accepts only an exact commit, so the submitted selector is always a
+        // revision; there is no branch name this pass could have resolved.
         let base = task
             .source
             .revision
@@ -701,51 +678,39 @@ where
             .map(|revision| revision.as_str().to_owned())
             .ok_or_else(|| {
                 cli_error(crate::native_v2_eval::EvalError::Invalid(format!(
-                    "eval {:?} sample {index} of arm {:?} was not pinned to a revision before it \
+                    "eval {:?} sample {index} of arm {:?} recorded no base revision before it \
                      was judged",
                     self.document.slug, arm.id
                 )))
             })?;
         let receipt = Delivery::recorded(output).unwrap_or_default();
-        let (patch, delivery) = match diff::delivered_diff(self.workspace, &base, output).await {
-            Ok(sample) => {
-                let patch = sample.patch;
-                (
-                    patch,
-                    Delivery {
-                        base_revision: Some(sample.base),
-                        tip_revision: Some(sample.tip),
-                        merged_revisions: sample.merged,
-                        ..receipt
-                    },
-                )
-            }
-            Err(problem) => {
-                let placeholder = problem.placeholder();
-                (
-                    placeholder.clone(),
-                    Delivery {
-                        base_revision: Some(problem.base),
-                        tip_revision: problem.tip,
-                        merged_revisions: problem.merged,
-                        problem: Some(placeholder),
-                        ..receipt
-                    },
-                )
-            }
+        let Some(tip) = receipt.head_revision.clone() else {
+            // A sample that published no head revision has no change to read. It is recorded as
+            // unmeasured rather than judged against an empty range, which a judge could only pass
+            // by guessing.
+            let judge_result = JudgeResult {
+                run_id: String::new(),
+                status: SampleStatus::Failed,
+                verdicts: Vec::new(),
+                attempts: Vec::new(),
+                reason: Some(format!(
+                    "{}the sample recorded no delivered head revision, so its judge had no change \
+                     to read",
+                    artifacts::NO_EVIDENCE_PREFIX
+                )),
+            };
+            return artifacts::write_json(&path, &judge_result).map_err(cli_error);
         };
         let judge_input = judge_directory.join(JUDGE_INPUT_ARTIFACT);
-        // The input owns the patch's truncation, so the recorded diff names the exact bytes the
-        // judge reads instead of a longer change that was never handed to it.
-        let input = artifacts::judge_input(self.document, &patch).map_err(cli_error)?;
-        artifacts::write_json_checked(
-            &judge_directory.join(JUDGE_DIFF_ARTIFACT),
-            &DiffRecord {
-                delivery: delivery.clone(),
-                patch: input.patch.clone(),
-            },
-        )
-        .map_err(cli_error)?;
+        // The judge is launched at the delivered revision and reads `base..tip` itself, so its
+        // input names the range instead of carrying a copy of the change that could only be
+        // truncated.
+        // The judge runs in the platform's checkout at `tip`, so its input names the repository
+        // and target branch the range is compared against. A path from this machine would name
+        // nothing the judge can open, and the range itself is what the judge reads.
+        let repository = task.target_branch.as_str().to_owned();
+        let input =
+            artifacts::judge_input(self.document, &repository, &base, &tip).map_err(cli_error)?;
         artifacts::write_json_checked(&judge_input, &input).map_err(cli_error)?;
         artifacts::write_json_checked(&judge_directory.join(GRAPH_ARTIFACT), &judge_graph)
             .map_err(cli_error)?;
@@ -758,55 +723,134 @@ where
             sample: index,
             stage: RunStage::Judge,
         };
-        // The judge inspects the checkout the diff ends at, so it is submitted at the diff tip.
-        // A sample whose diff has no resolved tip keeps the arm's pinned source.
-        let judge_source = match &delivery.tip_revision {
-            Some(tip) => config::ArmSource {
-                branch: task.source.branch.clone(),
-                revision: Some(SourceRevisionId::new(tip.clone()).map_err(|_| {
-                    cli_error(crate::native_v2_eval::EvalError::Invalid(format!(
-                        "eval {:?} sample {index} of arm {:?} derived an unusable diff tip {tip:?}",
-                        self.document.slug, arm.id
-                    )))
-                })?),
-                target_branch: task.source.target_branch.clone(),
-            },
-            None => task.source.clone(),
+        let judge_source = config::ArmSource {
+            branch: task.source.branch.clone(),
+            revision: Some(SourceRevisionId::new(tip.clone()).map_err(|_| {
+                cli_error(crate::native_v2_eval::EvalError::Invalid(format!(
+                    "eval {:?} sample {index} of arm {:?} recorded an unusable head revision \
+                     {tip:?}",
+                    self.document.slug, arm.id
+                )))
+            })?),
+            target_branch: task.source.target_branch.clone(),
         };
-        let submission = StageSubmission {
-            plan: SampleRun {
-                directory: &judge_directory,
-                input: &judge_input,
-                source: &judge_source,
-            },
-            title: judge_title(self.document, index)?,
-            adopt: !retry,
+        // Judging is read-only, so a provider or target failure costs an attempt rather than the
+        // sample's measurement. Every attempt is recorded, and the last one is the answer once no
+        // attempt settled.
+        // A resumed pass continues the runs the journal already recorded instead of starting the
+        // count over, so an interruption cannot spend more than the cap.
+        let recorded = self.journal.attempt(&arm.id, index, RunStage::Judge);
+        // A retired attempt was already spent, so a retry continues after it and never buys a run
+        // beyond the cap, however often the pass is resumed.
+        let requested = if retry {
+            recorded.saturating_add(1)
+        } else {
+            recorded.max(1)
         };
-        let mut judge_result = match self.dispatch(&identity, &submission).await? {
-            StageSettlement::Stopped => return Ok(()),
-            StageSettlement::Vanished { run_id } => JudgeResult {
-                run_id,
+        if requested > crate::native_v2_eval::EVAL_JUDGE_RUNS {
+            let judge_result = JudgeResult {
+                run_id: String::new(),
                 status: SampleStatus::Failed,
                 verdicts: Vec::new(),
-                reason: Some(artifacts::VANISHED_REASON.to_owned()),
-            },
-            StageSettlement::Settled(settled) => {
-                let mut judge_result = JudgeResult {
-                    run_id: settled.run_id,
-                    status: settled.status,
+                attempts: Vec::new(),
+                reason: Some(format!(
+                    "{}all {} judge runs were spent without an answer",
+                    artifacts::NO_EVIDENCE_PREFIX,
+                    crate::native_v2_eval::EVAL_JUDGE_RUNS
+                )),
+            };
+            return artifacts::write_json(&path, &judge_result).map_err(cli_error);
+        }
+        let start = requested.clamp(1, crate::native_v2_eval::EVAL_JUDGE_RUNS);
+        let mut attempts = Vec::new();
+        let mut last = None;
+        for attempt in start..=crate::native_v2_eval::EVAL_JUDGE_RUNS {
+            let submission = StageSubmission {
+                plan: SampleRun {
+                    directory: &judge_directory,
+                    input: &judge_input,
+                    source: &judge_source,
+                },
+                title: judge_title(self.document, index)?,
+                adopt: !retry && attempt == start,
+            };
+            let mut judged = match self.dispatch(&identity, &submission).await {
+                // A submission or target read that fails costs this attempt like a settled
+                // failure: the range is unchanged, so the stage asks again instead of aborting the
+                // pass with the sample unjudged.
+                Err(error) => JudgeResult {
+                    run_id: String::new(),
+                    status: SampleStatus::Failed,
                     verdicts: Vec::new(),
-                    reason: settled.reason,
-                };
-                if let Some(output) = settled.output {
-                    judge_result.verdicts =
-                        artifacts::verdicts(&output, &self.document.scoring.criteria)
-                            .map_err(cli_error)?;
+                    attempts: Vec::new(),
+                    reason: Some(format!(
+                        "{}the judge could not be started: {error}",
+                        artifacts::NO_EVIDENCE_PREFIX
+                    )),
+                },
+                Ok(StageSettlement::Stopped) => return Ok(()),
+                Ok(StageSettlement::Vanished { run_id }) => JudgeResult {
+                    run_id,
+                    status: SampleStatus::Failed,
+                    verdicts: Vec::new(),
+                    attempts: Vec::new(),
+                    reason: Some(artifacts::VANISHED_REASON.to_owned()),
+                },
+                Ok(StageSettlement::Settled(settled)) => {
+                    let mut judged = JudgeResult {
+                        run_id: settled.run_id,
+                        status: settled.status,
+                        verdicts: Vec::new(),
+                        attempts: Vec::new(),
+                        reason: settled.reason,
+                    };
+                    if let Some(output) = settled.output {
+                        // Only a criterion a judge decides is addressable: a command criterion is
+                        // recorded unmeasured, so a verdict claiming it would double-count.
+                        match artifacts::verdicts(
+                            &output,
+                            &artifacts::judged_criteria(self.document),
+                        ) {
+                            Ok(verdicts) => judged.verdicts = verdicts,
+                            // An unreadable answer costs this attempt like a failed run: the range
+                            // is unchanged, so the stage asks again instead of aborting the pass.
+                            Err(error) => {
+                                judged.status = SampleStatus::Failed;
+                                judged.reason = Some(format!(
+                                    "{}the judge's answer could not be read: {error}",
+                                    artifacts::NO_EVIDENCE_PREFIX
+                                ));
+                            }
+                        }
+                    }
+                    judged
                 }
-                judge_result
+            };
+            artifacts::normalize_judge(&mut judged);
+            let answered = judged.status == SampleStatus::Succeeded && !judged.verdicts.is_empty();
+            attempts.push(JudgeAttempt {
+                run_id: judged.run_id.clone(),
+                status: judged.status,
+                reason: judged.reason.clone(),
+            });
+            if answered {
+                judged.attempts = attempts;
+                return artifacts::write_json(&path, &judged).map_err(cli_error);
             }
-        };
-        artifacts::normalize_judge(&mut judge_result);
-        artifacts::write_json(&path, &judge_result).map_err(cli_error)
+            last = Some(judged);
+        }
+        let mut judged = last.ok_or_else(|| {
+            cli_error(crate::native_v2_eval::EvalError::Invalid(
+                "the eval asked for no judge attempts".to_owned(),
+            ))
+        })?;
+        let count = attempts.len();
+        judged.attempts = attempts;
+        judged.reason = Some(match judged.reason {
+            Some(reason) => format!("{reason} (after {count} judge attempts)"),
+            None => format!("the judge never settled (after {count} judge attempts)"),
+        });
+        artifacts::write_json(&path, &judged).map_err(cli_error)
     }
 
     /// Settle one stage: adopt the run the journal recorded, or submit a new one.
