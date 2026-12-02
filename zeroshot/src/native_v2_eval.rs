@@ -65,6 +65,12 @@ pub(crate) const EVAL_JUDGE_RUNS: u32 = 3;
 
 const MAX_ID_BYTES: usize = 128;
 
+/// Longest shell command a criterion may declare.
+///
+/// A command is one line the judge runs itself, so it stays short enough to read in a report and
+/// to travel in the judge's input beside the criterion it measures.
+const MAX_COMMAND_BYTES: usize = 512;
+
 /// Longest catalog URL an eval may price from; a URL is not an identifier.
 const MAX_SOURCE_BYTES: usize = 2048;
 
@@ -216,11 +222,11 @@ pub struct EvalCriterion {
     /// Positive criterion weight.
     #[serde(default = "default_weight")]
     pub weight: f64,
-    /// Command that would produce this criterion's evidence.
+    /// Shell command that produces this criterion's evidence.
     ///
-    /// A command-declared criterion is never judged: the platform this eval runs on has no
-    /// capability to execute a gate, so the criterion is recorded as unmeasured instead of being
-    /// silently passed or failed by a judge that never saw it run.
+    /// The judge runs it once in its own checkout of the sample's delivered tip and reports the
+    /// exit code it observed, which is the only evidence that decides the criterion. A command the
+    /// judge could not run leaves the criterion unmeasured rather than passed or failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
 }
@@ -526,6 +532,9 @@ impl EvalDocument {
                     criterion.id
                 )));
             }
+            if let Some(command) = &criterion.command {
+                validate_command(&criterion.id, command)?;
+            }
         }
 
         for (field, value) in [
@@ -651,6 +660,32 @@ fn validate_identifier(kind: &str, value: &str) -> Result<(), EvalError> {
         Some(reason) => Err(EvalError::Invalid(format!("{kind} {value:?} {reason}"))),
         None => Ok(()),
     }
+}
+
+/// Check the shell command one criterion declares.
+///
+/// The command is a single line the judge runs itself, so an empty one would measure nothing, an
+/// oversized one is not evidence a report can carry, and a line break or other control character
+/// would let a document smuggle a second command or a hidden instruction into the judge's input.
+/// Every refusal names the criterion whose command is wrong.
+fn validate_command(criterion: &str, command: &str) -> Result<(), EvalError> {
+    if command.trim().is_empty() {
+        return Err(EvalError::Invalid(format!(
+            "criterion {criterion:?} declares an empty command"
+        )));
+    }
+    if command.len() > MAX_COMMAND_BYTES {
+        return Err(EvalError::Invalid(format!(
+            "criterion {criterion:?} declares a command longer than {MAX_COMMAND_BYTES} bytes"
+        )));
+    }
+    if let Some(character) = command.chars().find(|character| character.is_control()) {
+        return Err(EvalError::Invalid(format!(
+            "criterion {criterion:?} declares a command containing the control character \
+             {character:?}, and a command must be one line"
+        )));
+    }
+    Ok(())
 }
 
 /// Check the catalog URL an eval prices from.
