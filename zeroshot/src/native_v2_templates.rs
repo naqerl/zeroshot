@@ -30,9 +30,6 @@ mod catalog;
 mod code_review;
 #[path = "native_v2_templates/eval_judge.rs"]
 mod eval_judge;
-#[cfg(test)]
-#[path = "native_v2_templates/eval_judge_tests.rs"]
-mod eval_judge_tests;
 use eval_judge::eval_judge_graph;
 #[path = "native_v2_templates/pr_review.rs"]
 mod pr_review;

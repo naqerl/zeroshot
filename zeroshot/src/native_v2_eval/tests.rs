@@ -414,16 +414,15 @@ fn verdicts_reject_unknown_criteria_and_score_duplicates_at_most_once() {
             id: "quality".to_owned(),
             pass: true,
             reason: "first".to_owned(),
-            exit_code: None,
         }]
     );
     let recorded = parsed.iter().collect::<Vec<_>>();
-    assert_eq!(weighted_score(criteria, &recorded, &[]), Some(1.0));
+    assert_eq!(weighted_score(criteria, &recorded), Some(1.0));
 
     let output = json!({"verdicts": [{"id": "quality", "pass": false, "reason": "no"}]});
     let parsed = verdicts(&output, criteria).unwrap();
     let recorded = parsed.iter().collect::<Vec<_>>();
-    assert_eq!(weighted_score(criteria, &recorded, &[]), Some(0.0));
+    assert_eq!(weighted_score(criteria, &recorded), Some(0.0));
 }
 
 #[test]
@@ -764,9 +763,7 @@ struct RecordedSample<'a> {
     arm: &'a str,
     sample: u32,
     result: super::run::SampleResult,
-    /// Each recorded verdict: the criterion, the pass it reported, and the exit code a command
-    /// criterion's verdict carried.
-    verdicts: &'a [(&'a str, bool, Option<i32>)],
+    verdicts: &'a [(&'a str, bool)],
 }
 
 /// One sample's recorded evidence, published exactly as a pass leaves it on disk.
@@ -800,11 +797,10 @@ fn record_sample(stamp: &std::path::Path, recorded: RecordedSample<'_>) {
         status: SampleStatus::Succeeded,
         verdicts: verdicts
             .iter()
-            .map(|(id, pass, exit_code)| Verdict {
+            .map(|(id, pass)| Verdict {
                 id: (*id).to_owned(),
                 pass: *pass,
                 reason: String::new(),
-                exit_code: *exit_code,
             })
             .collect(),
         attempts: Vec::new(),
@@ -896,7 +892,7 @@ fn quality_is_the_mean_of_each_sample_pass_rate() {
             arm: "baseline",
             sample: 0,
             result: succeeded("run-b0", Some(10_000), Some(recorded_usage.clone())),
-            verdicts: &[("quality", true, None), ("tests", true, None)],
+            verdicts: &[("quality", true), ("tests", true)],
         },
     );
     record_sample(
@@ -905,7 +901,7 @@ fn quality_is_the_mean_of_each_sample_pass_rate() {
             arm: "baseline",
             sample: 1,
             result: succeeded("run-b1", Some(20_000), Some(recorded_usage.clone())),
-            verdicts: &[("tests", true, None)],
+            verdicts: &[("tests", true)],
         },
     );
     record_sample(
@@ -914,7 +910,7 @@ fn quality_is_the_mean_of_each_sample_pass_rate() {
             arm: "candidate",
             sample: 0,
             result: succeeded("run-c0", Some(10_000), Some(recorded_usage.clone())),
-            verdicts: &[("quality", true, None), ("tests", true, None)],
+            verdicts: &[("quality", true), ("tests", true)],
         },
     );
     record_sample(
@@ -923,7 +919,7 @@ fn quality_is_the_mean_of_each_sample_pass_rate() {
             arm: "candidate",
             sample: 1,
             result: succeeded("run-c1", Some(20_000), Some(recorded_usage)),
-            verdicts: &[("quality", true, None), ("tests", true, None)],
+            verdicts: &[("quality", true), ("tests", true)],
         },
     );
 
@@ -969,7 +965,7 @@ fn a_missing_criterion_scores_as_not_passed() {
             arm: "baseline",
             sample: 0,
             result: succeeded("run-b0", None, None),
-            verdicts: &[("quality", true, None)],
+            verdicts: &[("quality", true)],
         },
     );
     record_sample(
@@ -978,7 +974,7 @@ fn a_missing_criterion_scores_as_not_passed() {
             arm: "baseline",
             sample: 1,
             result: succeeded("run-b1", None, None),
-            verdicts: &[("quality", true, None), ("tests", true, None)],
+            verdicts: &[("quality", true), ("tests", true)],
         },
     );
     record_sample(
@@ -987,7 +983,7 @@ fn a_missing_criterion_scores_as_not_passed() {
             arm: "candidate",
             sample: 0,
             result: succeeded("run-c0", None, None),
-            verdicts: &[("quality", true, None), ("tests", true, None)],
+            verdicts: &[("quality", true), ("tests", true)],
         },
     );
     record_sample(
@@ -996,7 +992,7 @@ fn a_missing_criterion_scores_as_not_passed() {
             arm: "candidate",
             sample: 1,
             result: succeeded("run-c1", None, None),
-            verdicts: &[("quality", true, None), ("tests", true, None)],
+            verdicts: &[("quality", true), ("tests", true)],
         },
     );
 
@@ -1032,7 +1028,7 @@ fn the_report_shows_each_sample_and_explains_every_missing_measurement() {
             arm: "baseline",
             sample: 0,
             result: succeeded("run-b0", None, None),
-            verdicts: &[("quality", true, None), ("tests", true, None)],
+            verdicts: &[("quality", true), ("tests", true)],
         },
     );
     record_sample(
@@ -1041,7 +1037,7 @@ fn the_report_shows_each_sample_and_explains_every_missing_measurement() {
             arm: "baseline",
             sample: 1,
             result: succeeded("run-b1", None, None),
-            verdicts: &[("quality", true, None), ("tests", false, None)],
+            verdicts: &[("quality", true), ("tests", false)],
         },
     );
     record_sample(
@@ -1050,7 +1046,7 @@ fn the_report_shows_each_sample_and_explains_every_missing_measurement() {
             arm: "candidate",
             sample: 0,
             result: succeeded("run-c0", Some(10_000), Some(usage(10, 1))),
-            verdicts: &[("quality", true, None), ("tests", true, None)],
+            verdicts: &[("quality", true), ("tests", true)],
         },
     );
     record_sample(
@@ -1059,7 +1055,7 @@ fn the_report_shows_each_sample_and_explains_every_missing_measurement() {
             arm: "candidate",
             sample: 1,
             result: succeeded("run-c1", Some(20_000), Some(usage(10, 1))),
-            verdicts: &[("quality", true, None), ("tests", true, None)],
+            verdicts: &[("quality", true), ("tests", true)],
         },
     );
 
@@ -1099,7 +1095,7 @@ fn the_report_names_the_branch_each_sample_delivered_to() {
             arm: "baseline",
             sample: 0,
             result: succeeded("run-b0", None, None),
-            verdicts: &[("quality", true, None)],
+            verdicts: &[("quality", true)],
         },
     );
     record_sample(
@@ -1108,7 +1104,7 @@ fn the_report_names_the_branch_each_sample_delivered_to() {
             arm: "candidate",
             sample: 0,
             result: succeeded("run-c0", None, None),
-            verdicts: &[("quality", true, None)],
+            verdicts: &[("quality", true)],
         },
     );
     // The branch is recorded evidence of where the work was delivered, so the report reads it from
@@ -1285,7 +1281,7 @@ fn record_samples(
                     arm,
                     sample: index as u32,
                     result: succeeded(&format!("run-{arm}-{index}"), Some(*duration), usage()),
-                    verdicts: &[("quality", true, None)],
+                    verdicts: &[("quality", true)],
                 },
             );
         }
@@ -1394,7 +1390,7 @@ fn a_sample_whose_usage_is_incomplete_is_not_priced() {
             arm: "candidate",
             sample: 1,
             result: succeeded("run-candidate-1", Some(20_000), Some(partial)),
-            verdicts: &[("quality", true, None)],
+            verdicts: &[("quality", true)],
         },
     );
 
@@ -1748,31 +1744,27 @@ fn a_pass_that_reports_missing_evidence_is_downgraded_once() {
                 id: "c5".to_owned(),
                 pass: true,
                 reason: unreachable.to_owned(),
-                exit_code: None,
             },
             Verdict {
                 id: "tests".to_owned(),
                 pass: true,
                 reason: "the new test covers the change".to_owned(),
-                exit_code: None,
             },
             Verdict {
                 id: "style".to_owned(),
                 pass: false,
                 reason: "no evidence: the sample delivered nothing".to_owned(),
-                exit_code: None,
             },
             Verdict {
                 id: "lint".to_owned(),
                 pass: true,
                 reason: "the change reads cleanly, though the lint gate did not run here"
                     .to_owned(),
-                exit_code: None,
             },
         ],
         reason: None,
     };
-    normalize_judge(&mut judge, &[]);
+    normalize_judge(&mut judge);
     assert!(
         !judge.verdicts[0].pass,
         "a pass whose reason names a gate that could not run is not a pass"
@@ -1797,7 +1789,7 @@ fn a_pass_that_reports_missing_evidence_is_downgraded_once() {
         "no evidence: the change reads cleanly, though the lint gate did not run here"
     );
 
-    normalize_judge(&mut judge, &[]);
+    normalize_judge(&mut judge);
     assert_eq!(
         judge.verdicts[0].reason,
         format!("no evidence: {unreachable}"),
@@ -1930,19 +1922,16 @@ fn a_verdict_reason_is_bounded_and_never_carries_pasted_output() {
                 id: "quality".to_owned(),
                 pass: true,
                 reason: long,
-                exit_code: None,
             },
             super::run::Verdict {
                 id: "tests".to_owned(),
                 pass: true,
                 reason: pasted.to_owned(),
-                exit_code: None,
             },
             super::run::Verdict {
                 id: "docs".to_owned(),
                 pass: true,
                 reason: "honest but the run recorded no evidence of it".to_owned(),
-                exit_code: None,
             },
         ],
         attempts: Vec::new(),
@@ -1954,7 +1943,7 @@ fn a_verdict_reason_is_bounded_and_never_carries_pasted_output() {
             reason: None,
         }
     };
-    super::run::normalize_judge(&mut judge, &[]);
+    super::run::normalize_judge(&mut judge);
     assert!(judge.verdicts[0].reason.chars().count() <= super::run::MAX_REASON_CHARS + 1);
     assert!(judge.verdicts[1].reason.contains("[pasted output removed]"));
     assert!(!judge.verdicts[1].reason.contains("@@"));
@@ -1967,7 +1956,7 @@ fn a_verdict_reason_is_bounded_and_never_carries_pasted_output() {
 }
 
 #[test]
-fn a_command_criterion_is_measured_by_the_exit_code_the_judge_reported() {
+fn a_command_criterion_is_unmeasured_and_named_per_arm() {
     let evaluation = judged_document(
         "alpha",
         1,
@@ -1984,114 +1973,17 @@ fn a_command_criterion_is_measured_by_the_exit_code_the_judge_reported() {
                 arm,
                 sample,
                 result: succeeded("run", None, None),
-                verdicts: &[("quality", true, None), ("gate", true, Some(0))],
-            },
-        );
-    }
-    let summary = reduce(&evaluation, stamp.path());
-    assert_eq!(
-        summary.arms[0].unmeasured, 0,
-        "a code the judge observed measured the criterion"
-    );
-    assert!(summary.samples[0].unmeasured.is_empty());
-    assert_eq!(
-        summary.arms[0].score,
-        Some(1.0),
-        "both criteria passed, so the command's exit code counts in the weighted rate"
-    );
-    let gate = summary.samples[0]
-        .verdicts
-        .iter()
-        .find(|verdict| verdict.id == "gate")
-        .expect("the command criterion keeps its verdict");
-    assert_eq!(gate.exit_code, Some(0));
-    assert!(gate.pass);
-    assert!(
-        gate.reason.contains("command \"make test\" exited 0"),
-        "the reason names the command and its code: {}",
-        gate.reason
-    );
-
-    let report = super::run::report(&summary);
-    assert!(
-        report.contains("| Arm | Sample | Trait | Verdict | Exit code | Reason |"),
-        "a command criterion's evidence is its exit code: {report}"
-    );
-    assert!(
-        report.contains("exit code the judge recorded for its run of that command"),
-        "the definitions say how a command criterion is measured: {report}"
-    );
-}
-
-#[test]
-fn a_command_that_exited_nonzero_fails_the_criterion_whatever_the_judge_claimed() {
-    let evaluation = judged_document(
-        "alpha",
-        1,
-        json!([
-            {"id": "quality", "weight": 1.0},
-            {"id": "gate", "weight": 1.0, "command": "make test"}
-        ]),
-    );
-    let stamp = TempDir::new().unwrap();
-    for (arm, sample) in [("baseline", 0), ("candidate", 0)] {
-        record_sample(
-            stamp.path(),
-            RecordedSample {
-                arm,
-                sample,
-                result: succeeded("run", None, None),
-                verdicts: &[("quality", true, None), ("gate", true, Some(2))],
-            },
-        );
-    }
-    let summary = reduce(&evaluation, stamp.path());
-    let gate = summary.samples[0]
-        .verdicts
-        .iter()
-        .find(|verdict| verdict.id == "gate")
-        .expect("the command criterion keeps its verdict");
-    assert!(
-        !gate.pass,
-        "the exit code is the evidence, so a passing claim cannot outvote it"
-    );
-    assert_eq!(gate.exit_code, Some(2));
-    assert!(
-        gate.reason.contains("command \"make test\" exited 2"),
-        "{}",
-        gate.reason
-    );
-    assert_eq!(
-        summary.arms[0].score,
-        Some(0.5),
-        "the failed command takes half the weight"
-    );
-}
-
-#[test]
-fn a_command_that_recorded_no_exit_code_is_unmeasured_and_leaves_the_score() {
-    let evaluation = judged_document(
-        "alpha",
-        1,
-        json!([
-            {"id": "quality", "weight": 1.0},
-            {"id": "gate", "weight": 1.0, "command": "make test"}
-        ]),
-    );
-    let stamp = TempDir::new().unwrap();
-    for (arm, sample) in [("baseline", 0), ("candidate", 0)] {
-        record_sample(
-            stamp.path(),
-            RecordedSample {
-                arm,
-                sample,
-                result: succeeded("run", None, None),
-                verdicts: &[("quality", true, None), ("gate", false, None)],
+                verdicts: &[("quality", true)],
             },
         );
     }
     let summary = reduce(&evaluation, stamp.path());
     assert_eq!(summary.arms[0].unmeasured, 1);
+    assert_eq!(
+        summary.samples[0].unmeasured.len(),
+        1,
+        "the platform recorded no measurement for the command criterion"
+    );
     let unmeasured = &summary.samples[0].unmeasured[0];
     assert_eq!(unmeasured.id, "gate");
     assert!(
@@ -2100,155 +1992,19 @@ fn a_command_that_recorded_no_exit_code_is_unmeasured_and_leaves_the_score() {
             .starts_with(super::run::NO_EVIDENCE_PREFIX)
     );
     assert!(
-        unmeasured.reason.contains("command \"make test\""),
-        "the reason names the command that was not run: {}",
+        unmeasured.reason.contains("not a capability"),
+        "{}",
         unmeasured.reason
     );
     assert_eq!(
         summary.arms[0].score,
         Some(1.0),
-        "an unmeasured criterion leaves both the numerator and the denominator"
-    );
-
-    let report = super::run::report(&summary);
-    assert!(
-        report.contains("left a criterion unmeasured in 1 of its 1 samples (`gate` in 1 sample)"),
-        "the notes say how much of each arm the missing evidence covers: {report}"
-    );
-    assert!(
-        !report.contains("| fail | 0 |"),
-        "an unrun command is never reported as a passed or failed criterion: {report}"
-    );
-    assert!(
-        report.contains("| gate | unmeasured | n/a |"),
-        "the verdict table names the criterion instead of dropping it: {report}"
-    );
-    assert!(
-        !report.contains("unjudged"),
-        "a sample the judge answered is not reported as one it never judged: {report}"
-    );
-}
-
-#[test]
-fn a_command_verdict_is_reduced_from_its_code_once_and_keeps_a_failing_runs_explanation() {
-    use super::run::{JudgeResult, SampleStatus, Verdict, normalize_judge};
-
-    let criteria = vec![
-        super::EvalCriterion {
-            id: "gate".to_owned(),
-            description: None,
-            weight: 1.0,
-            command: Some("make test".to_owned()),
-        },
-        super::EvalCriterion {
-            id: "smoke".to_owned(),
-            description: None,
-            weight: 1.0,
-            command: Some("cargo run -- smoke".to_owned()),
-        },
-    ];
-    let mut judge = JudgeResult {
-        run_id: "judge".to_owned(),
-        attempts: Vec::new(),
-        status: SampleStatus::Succeeded,
-        verdicts: vec![
-            Verdict {
-                id: "gate".to_owned(),
-                pass: true,
-                reason: "three tests failed".to_owned(),
-                exit_code: Some(2),
-            },
-            Verdict {
-                id: "smoke".to_owned(),
-                pass: true,
-                reason: "every check is green".to_owned(),
-                exit_code: Some(0),
-            },
-        ],
-        reason: None,
-    };
-    normalize_judge(&mut judge, &criteria);
-    assert!(
-        !judge.verdicts[0].pass,
-        "a nonzero code is the evidence, whatever the judge claimed"
-    );
-    assert_eq!(
-        judge.verdicts[0].reason, "command \"make test\" exited 2: three tests failed",
-        "a measured fail keeps the judge's account of what the run showed"
-    );
-    assert!(judge.verdicts[1].pass);
-    assert_eq!(
-        judge.verdicts[1].reason, "command \"cargo run -- smoke\" exited 0",
-        "a zero code is the whole evidence for a pass"
-    );
-
-    let reduced = judge.verdicts.clone();
-    normalize_judge(&mut judge, &criteria);
-    assert_eq!(
-        judge.verdicts, reduced,
-        "regenerating a report from recorded evidence reduces the same verdicts to the same words"
-    );
-}
-
-#[test]
-fn a_criterion_declaring_no_command_ignores_an_exit_code() {
-    let evaluation = judged_document("alpha", 1, json!([{"id": "quality", "weight": 1.0}]));
-    let stamp = TempDir::new().unwrap();
-    for (arm, sample) in [("baseline", 0), ("candidate", 0)] {
-        record_sample(
-            stamp.path(),
-            RecordedSample {
-                arm,
-                sample,
-                result: succeeded("run", None, None),
-                verdicts: &[("quality", false, Some(0))],
-            },
-        );
-    }
-    let summary = reduce(&evaluation, stamp.path());
-    assert!(
-        summary.samples[0].unmeasured.is_empty(),
-        "a criterion that declares no command is always measured by its verdict"
-    );
-    assert_eq!(summary.samples[0].verdicts[0].exit_code, None);
-    assert_eq!(
-        summary.arms[0].score,
-        Some(0.0),
-        "a code for a criterion with no command cannot turn its fail into a pass"
+        "quality covers only the judged criteria, so the unmeasured gate neither passes nor fails"
     );
     let report = super::run::report(&summary);
-    assert!(
-        !report.contains("Exit code"),
-        "an eval without command criteria keeps its verdict table: {report}"
-    );
-}
-
-#[test]
-fn a_command_criterion_refuses_an_empty_control_or_oversized_command() {
-    for (command, expected) in [
-        (String::new(), "empty command"),
-        ("make\ntest".to_owned(), "control character"),
-        ("x".repeat(513), "longer than 512 bytes"),
-    ] {
-        let evaluation = judged_document(
-            "alpha",
-            1,
-            json!([{"id": "gate", "weight": 1.0, "command": command}]),
-        );
-        let error = evaluation.validate().unwrap_err();
-        assert!(
-            matches!(&error, EvalError::Invalid(message)
-                if message.contains(expected) && message.contains("gate")),
-            "{command:?} must be refused naming the criterion: {error:?}"
-        );
-    }
-
-    let evaluation = judged_document(
-        "alpha",
-        1,
-        json!([{"id": "gate", "weight": 1.0, "command": "cargo test -p zeroshot"}]),
-    );
-    evaluation.validate().unwrap();
+    assert!(report.contains("1 unmeasured criteria"), "{report}");
+    assert!(report.contains("`gate`"), "{report}");
+    assert!(report.contains("not a capability"), "{report}");
 }
 
 #[test]
