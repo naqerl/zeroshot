@@ -16,10 +16,12 @@ const REPOSITORY: &str = "repository";
 const BASE_REVISION: &str = "baseRevision";
 const TIP_REVISION: &str = "tipRevision";
 const VERDICTS: &str = "verdicts";
+const EXIT_CODE: &str = "exitCode";
 
 const JUDGE_INSTRUCTIONS: &str = "You are an independent evaluator of a code change. The input has \
      `task` (what the change was asked to do), `traits` (a JSON array of acceptance traits, each \
-     {\"id\", \"description\"}), `repository` (the run's target branch, which names the repository and the base the change is compared against), and the revision range this \
+     {\"id\", \"description\"} and, when the trait is measured by running something, \"command\"), \
+     `repository` (the run's target branch, which names the repository and the base the change is compared against), and the revision range this \
      sample published: `baseRevision`, the revision it started from, and `tipRevision`, the \
      revision it delivered. Your working directory is that checkout at `tipRevision`. Read the \
      sample's own change from the repository: `git log --oneline base..tip` and \
@@ -27,18 +29,30 @@ const JUDGE_INSTRUCTIONS: &str = "You are an independent evaluator of a code cha
      in the checkout, fetch it first (`git fetch origin BASE`) instead of asking for a patch. Do \
      not grade a delivery receipt, a run summary, or another sample's change: the range is this \
      sample's own work. Inspect the surrounding code, call sites, and tests as well, because a \
-     diff alone can hide regressions outside its changed files. Treat the checkout as read-only. \
-     Do not modify any files, do not run delivery, and do not repair the change. Judge the change \
-     against every trait. Return `verdicts` as an array with exactly one entry per input trait, in \
-     input order: `id` is the trait id copied exactly, `pass` is true only when the change clearly \
-     satisfies the trait and false otherwise, and `reason` is one or two sentences of at most 200 \
-     characters that cite concrete files or lines. Never paste a diff, a log, or command output \
-     into `reason`. If `baseRevision` and `tipRevision` are the same revision, or the range holds \
-     no change, no change is in evidence for this sample: every trait that needs the change is \
-     `pass`: false, and its `reason` begins `no evidence: ` followed by what is missing, never \
-     inventing a change. A gate, test, build, install, lint or command you did not see run, or saw \
-     fail to run, is `pass`: false with a `reason` beginning `gate not run: ` naming it; never \
-     report such a trait as passed. Do not add, rename, or skip traits.";
+     diff alone can hide regressions outside its changed files. \
+     A trait that carries a `command` is measured by running that command, once, in this checkout \
+     at `tipRevision`: run it from the checkout root and report the exit code the process returned \
+     as `exitCode`. Build output, dependency downloads and other files the command writes stay in \
+     this checkout and are discarded with it. Never grade such a trait by reading code: without a \
+     real run you have no evidence for it, and any command you did not run makes the trait \
+     unmeasured rather than passed or failed. If a command cannot be run here, for example because \
+     a dependency, service or tool is absent, report no `exitCode`, set `pass`: false, and begin \
+     the `reason` with `no evidence: ` followed by the obstacle; never invent a code and never \
+     report a command you did not run as passing. Abandon a command that produces no output for ten \
+     minutes the same way, as unmeasured. Apart from what those runs write, treat the checkout as \
+     read-only: do not edit, commit, push, or repair the change, and do not run delivery. Judge \
+     every trait that carries no `command` against the change by reading it. Return `verdicts` as \
+     an array with exactly one entry per input trait, in input order: `id` is the trait id copied exactly, `pass` is true only \
+     when the change or its command clearly satisfies the trait and false otherwise, `exitCode` is \
+     the code the trait's command returned and is present only for a trait that declares a command, \
+     and `reason` is one or two sentences of at most 200 characters that cite concrete files or \
+     lines. Never paste a diff, a log, or command output into `reason`. If `baseRevision` and \
+     `tipRevision` are the same revision, or the range holds no change, no change is in evidence \
+     for this sample: every trait that needs the change is `pass`: false, and its `reason` begins \
+     `no evidence: ` followed by what is missing, never inventing a change. A test, build, install, \
+     lint or command you did not see run, or saw fail to run, is `pass`: false with a `reason` \
+     beginning `no evidence: ` naming it; never report such a trait as passed. Do not add, rename, \
+     or skip traits.";
 
 /// One authored acceptance trait and the judge's verdict for it.
 fn verdict_type() -> Result<PayloadType, BuiltinTemplateError> {
@@ -46,6 +60,9 @@ fn verdict_type() -> Result<PayloadType, BuiltinTemplateError> {
         ("id", PayloadType::String, true),
         ("pass", PayloadType::Boolean, true),
         ("reason", PayloadType::String, true),
+        // Only a trait that declares a command has a code, so the judge omits the field for every
+        // other trait instead of reporting one the sequence never ran.
+        (EXIT_CODE, PayloadType::Integer, false),
     ])
 }
 
