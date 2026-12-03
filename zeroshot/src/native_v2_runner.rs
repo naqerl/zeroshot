@@ -43,6 +43,8 @@ pub(crate) use response::render_agent_prompt_with_schema;
 
 pub use response::{render_agent_prompt, NodeResponseContract};
 pub(crate) use response::ProviderSchemaDialect;
+#[cfg(test)]
+pub(crate) use response::review;
 pub(crate) use response::{
     AgentResponse, AgentResponseState, ResponseDelivery, TurnEvidence, TurnOutcome,
     resolve_agent_response_with_delivery, resolve_agent_response_with_dialect,

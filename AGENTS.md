@@ -982,7 +982,11 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   for the verdict only inside the existing correction budget, and is published as a truncated
   verdict before the run fails; merge delivery
   never merges a truncated verdict. The runtime passes a caller-declared output limit through
-  unchanged and charges review turns no budget of its own.
+  unchanged and charges review turns no budget of its own. Bounded-review detection reads the
+  compact per-criterion `criteria` diagnostic, never a payload `findings` field: specialist review
+  graphs publish findings as ordinary output and keep their complete list, so only a bounded
+  contract's verdict volumes are capped. The one synthesized truncation outcome replaces a null
+  contract's output with an empty object and is the only outcome exempt from shape revalidation.
   A Codex `turn.completed` with a final agent message preserves its answer and usage across later
   process failures. Its remaining output and process wait share a 250 ms grace, followed by bounded
   release and confirmed process-tree cleanup. Teardown failures are logged once without replacing

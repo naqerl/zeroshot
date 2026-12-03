@@ -70,6 +70,9 @@ pub(super) struct ClaudeTranscript {
     /// Anthropic's own stop reason for the last assistant message, kept so a reply cut at the
     /// output limit is reported as a length outcome instead of a shape fault.
     last_stop_reason: Option<String>,
+    /// The message `last_stop_reason` belongs to, so a later message that names no stop reason
+    /// cannot inherit an earlier `max_tokens` and be receipted as a length cut.
+    stop_reason_message: Option<String>,
     permission_denials: PermissionDenials,
     pending: ProviderText,
     tools: ToolActivity,
@@ -114,6 +117,7 @@ impl ClaudeTranscript {
             malformed_records: 0,
             oversized_records: 0,
             last_stop_reason: None,
+            stop_reason_message: None,
             permission_denials: PermissionDenials::default(),
             pending: ProviderText::new(&redactions),
             tools: ToolActivity::default(),
@@ -520,6 +524,19 @@ impl ClaudeTranscript {
         }
     }
 
+    /// A stop reason describes the message that reported it. Starting a different message
+    /// clears the previous one, so a reply that names no stop reason is never named a length cut
+    /// after an earlier message was cut.
+    fn begin_message(&mut self, message_id: Option<&str>) {
+        let Some(message_id) = message_id else {
+            return;
+        };
+        if self.stop_reason_message.as_deref() != Some(message_id) {
+            self.stop_reason_message = Some(message_id.to_owned());
+            self.last_stop_reason = None;
+        }
+    }
+
     fn parse_message_start(&mut self, event: &serde_json::Map<String, Value>) {
         self.active_stream_message = None;
         let Some(message) = event.get("message").and_then(Value::as_object) else {
@@ -532,6 +549,7 @@ impl ClaudeTranscript {
             return;
         };
         self.active_stream_message = Some(message_id.to_owned());
+        self.begin_message(Some(message_id));
         if message.contains_key("usage") {
             match parse_usage_snapshot(message.get("usage"), UsageKeys::CLAUDE_STREAM) {
                 Some(usage) => self.provisional_usage.replace_message(message_id, usage),
@@ -565,6 +583,7 @@ impl ClaudeTranscript {
         if event.get("error").and_then(Value::as_str) == Some("authentication_failed") {
             self.authentication_rejected = true;
         }
+        self.begin_message(message_identity(message));
         if let Some(stop_reason) = message.get("stop_reason").and_then(Value::as_str) {
             self.last_stop_reason = Some(stop_reason.to_owned());
         }

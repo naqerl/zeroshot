@@ -585,8 +585,48 @@ fn review_verifier_contract() -> NodeResponseContract {
             ])
             .assert_value(),
         )]),
-        diagnostic: review_diagnostic(),
+        diagnostic: compact_review_diagnostic(),
     }
+}
+
+/// The compact verdict diagnostic: an overall message, optional flat findings and the optional
+/// per-criterion array that marks a bounded review contract.
+fn compact_review_diagnostic() -> PayloadType {
+    let mut fields = json!({
+        "message": { "type": { "kind": "string" }, "required": true },
+        "verdict": { "type": { "kind": "string" }, "required": false },
+        "findings": {
+            "type": {
+                "kind": "array",
+                "items": {
+                    "kind": "record",
+                    "fields": {
+                        "summary": { "type": { "kind": "string" }, "required": true },
+                        "location": { "type": { "kind": "string" }, "required": false }
+                    }
+                }
+            },
+            "required": false
+        }
+    });
+    fields.as_object_mut().assert_value().insert(
+        "criteria".to_owned(),
+        json!({
+            "type": {
+                "kind": "array",
+                "items": {
+                    "kind": "record",
+                    "fields": {
+                        "id": { "type": { "kind": "string" }, "required": true },
+                        "pass": { "type": { "kind": "boolean" }, "required": true },
+                        "reason": { "type": { "kind": "string" }, "required": true }
+                    }
+                }
+            },
+            "required": false
+        }),
+    );
+    serde_json::from_value(json!({ "kind": "record", "fields": fields })).assert_value()
 }
 
 fn resolve_review_response(
@@ -1652,12 +1692,35 @@ fn only_the_compact_verdict_is_capped_and_specialist_findings_survive() {
 #[test]
 fn a_synthesized_truncated_verdict_passes_contract_validation() {
     let mut contract = review_verifier_contract();
+    assert_eq!(
+        match &contract {
+            NodeResponseContract::Verifier { output, .. } => output,
+            NodeResponseContract::Worker { .. } => panic!("test contract is a verifier"),
+        },
+        &PayloadType::Null,
+        "a review verifier declares no output of its own"
+    );
     if let NodeResponseContract::Verifier { signals, .. } = &mut contract {
         signals.insert(
             FieldName::new(review::TRUNCATED_FIELD).assert_value(),
             truncated_signal_set(),
         );
     }
+    // The exemption is exactly as narrow as the synthesized verdict: any other substituted output
+    // is still revalidated against the declared null output and rejected.
+    let substituted = WorkerOutcome::Verifier {
+        output: json!({}),
+        artifacts: Vec::new(),
+        signals: BTreeMap::from([(
+            FieldName::new(review::TRUNCATED_FIELD).assert_value(),
+            EnumLabel::new(review::EMPTY_REASON).assert_value(),
+        )]),
+        diagnostic: json!({"message": "the review output was rejected"}),
+    };
+    assert!(
+        contract.validate_outcome(&substituted).is_err(),
+        "an ordinary substituted empty output is not this verifier's output"
+    );
     let outcome = contract
         .truncated_outcome(
             &format!(
@@ -1681,6 +1744,92 @@ fn a_synthesized_truncated_verdict_passes_contract_validation() {
         Some(&EnumLabel::new(review::EMPTY_REASON).assert_value()),
         "the terminal signal names the same outcome as the receipt"
     );
+}
+
+/// A saved graph may predate the named outcomes and offer only `["false", "true"]`. The
+/// synthesized verdict must carry the label that graph's own truncation guard reads instead of a
+/// name it never declares.
+#[test]
+fn a_saved_contract_without_named_outcomes_uses_its_own_truncation_label() {
+    let mut contract = review_verifier_contract();
+    let NodeResponseContract::Verifier { signals, .. } = &mut contract else {
+        unreachable!("test contract is a verifier")
+    };
+    signals.insert(
+        FieldName::new(review::TRUNCATED_FIELD).assert_value(),
+        NonEmptyEnumSet::new(vec![
+            EnumLabel::new("false").assert_value(),
+            EnumLabel::new("true").assert_value(),
+        ])
+        .assert_value(),
+    );
+    let outcome = contract
+        .truncated_outcome(
+            &format!(
+                "{}{}",
+                review::TRUNCATION_OUTCOME_PREFIX,
+                review::EMPTY_REASON
+            ),
+            review::EMPTY_REASON,
+        )
+        .assert_value();
+    let WorkerOutcome::Verifier { signals, .. } = &outcome else {
+        panic!("a bounded review must build a verifier outcome")
+    };
+    assert_eq!(
+        signals.get(&FieldName::new(review::TRUNCATED_FIELD).assert_value()),
+        Some(&EnumLabel::new("true").assert_value()),
+        "the saved graph's own truncated label is kept"
+    );
+    contract.validate_outcome(&outcome).assert_value();
+}
+
+/// A contract with no `truncated` signal cannot report a kept head. It settles malformed and must
+/// not log a receipt for an outcome it never delivered.
+#[tokio::test]
+async fn a_review_contract_without_a_truncation_signal_logs_no_receipt() {
+    let contract = review_verifier_contract();
+    let (_cancel, control, mut durable) =
+        crate::native_v2_runner::test_support::control_with_capacity(8);
+    let mut state = AgentResponseState::new_review(
+        contract.clone(),
+        Some("0123456789abcdef".to_owned()),
+        &json!({"diff": "x"}),
+        "Review the change.".to_owned(),
+    );
+    for attempt in 0..3 {
+        let correction = super::resolve_agent_response(&contract, "")
+            .assert_value()
+            .with_evidence(super::TurnEvidence::default());
+        let outcome = state
+            .accept("fixture", &control, correction)
+            .await
+            .assert_value();
+        if attempt < 2 {
+            assert!(outcome.is_none(), "a correction is not a settlement");
+        } else {
+            assert_eq!(outcome.assert_value(), WorkerOutcome::malformed());
+        }
+    }
+    for _ in 0..2 {
+        match durable.recv().await.assert_value() {
+            crate::native_v2_runner::DurableNodeEvent::Output { output, .. } => {
+                assert_eq!(output.stream, LiveOutputStream::System);
+            }
+            other => panic!("expected a review attempt notice: {other:?}"),
+        }
+    }
+    match durable.recv().await.assert_value() {
+        crate::native_v2_runner::DurableNodeEvent::Output { output, .. } => {
+            assert_eq!(output.stream, LiveOutputStream::System);
+            assert!(
+                output.text.contains("final output remained malformed"),
+                "{}",
+                output.text
+            );
+        }
+        other => panic!("expected the malformed settlement notice: {other:?}"),
+    }
 }
 
 /// Each unreadable turn is reported under its own name, keeps the reviewed head as a truncated

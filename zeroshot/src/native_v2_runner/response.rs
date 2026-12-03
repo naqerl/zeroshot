@@ -80,7 +80,7 @@ impl NodeResponseContract {
                 signals,
                 diagnostic,
             } => {
-                let bounded_review = review::payload_has_findings(diagnostic);
+                let bounded_review = review::payload_has_criteria(diagnostic);
                 let signal_properties = signals
                     .iter()
                     .filter(|(name, _)| !is_optional_signal(name, bounded_review))
@@ -133,10 +133,15 @@ impl NodeResponseContract {
         }
     }
 
+    /// True only for the compact per-criterion verdict contract.
+    ///
+    /// A specialist review graph also publishes `findings`, as ordinary output, and its complete
+    /// finding list is part of its own contract. Keying the shape caps and the `truncated` signal
+    /// on that field would silently replace those graphs' contract with this one.
     pub(crate) fn is_bounded_review(&self) -> bool {
         matches!(
             self,
-            Self::Verifier { diagnostic, .. } if review::payload_has_findings(diagnostic)
+            Self::Verifier { diagnostic, .. } if review::payload_has_criteria(diagnostic)
         )
     }
 
@@ -162,7 +167,9 @@ impl NodeResponseContract {
         let mut actual = BTreeMap::new();
         for (name, labels) in signals {
             let label = if name.as_str() == review::TRUNCATED_FIELD {
-                reason
+                // A saved graph may predate the named outcomes and declare only
+                // `["false", "true"]`. Never invent a label its own guards cannot read.
+                truncation_label(labels, reason)?
             } else if name.as_str() == review::VERDICT_FIELD
                 && labels
                     .values()
@@ -340,6 +347,7 @@ impl NodeResponseContract {
         let (
             Self::Verifier {
                 diagnostic: expected,
+                signals: declared,
                 ..
             },
             WorkerOutcome::Verifier {
@@ -353,9 +361,15 @@ impl NodeResponseContract {
             return false;
         };
         !output.is_null()
-            && review::payload_has_findings(expected)
+            && review::payload_has_criteria(expected)
             && signals.iter().any(|(name, label)| {
-                name.as_str() == review::TRUNCATED_FIELD && review::is_unreadable(label.as_str())
+                // The label is the contract's own: a saved graph that predates the named
+                // outcomes gets its declared truncation label instead of an invented one.
+                name.as_str() == review::TRUNCATED_FIELD
+                    && label.as_str() != "false"
+                    && declared
+                        .get(name)
+                        .is_some_and(|labels| labels.values().iter().any(|known| known == label))
             })
             && diagnostic
                 .get("message")
@@ -387,7 +401,7 @@ impl NodeResponseContract {
                 expected_diagnostic
                     .validate_value(diagnostic)
                     .map_err(|error| NodeResponseError::new(format!("diagnostic {error}")))?;
-                let bounded_review = review::payload_has_findings(expected_diagnostic);
+                let bounded_review = review::payload_has_criteria(expected_diagnostic);
                 if bounded_review {
                     // Only the compact verdict contract owns the shape caps. Specialist review
                     // templates also publish `findings` as ordinary output, and their complete
@@ -642,18 +656,7 @@ impl AgentResponseState {
                         detail,
                     ));
                     if review::is_unreadable(reason) {
-                        let receipt = review::truncation_receipt(
-                            &json!({review::HEAD_REVISION_FIELD: review.head_revision}),
-                            reason,
-                            &review.records,
-                        );
-                        control
-                            .emit(LiveOutput::new(
-                                LiveOutputStream::Output,
-                                format!("review_receipt {receipt}"),
-                            )?)
-                            .await?;
-                        if let Some(outcome) = review.contract.truncated_outcome(
+                        let synthesized = review.contract.truncated_outcome(
                             &format!(
                                 "{}{reason}: the review verdict stayed unreadable after {} named \
                                  attempts; the delivered head is kept for a follow-up",
@@ -661,7 +664,22 @@ impl AgentResponseState {
                                 1 + MAX_OUTPUT_CORRECTIONS
                             ),
                             reason,
-                        ) {
+                        );
+                        // The receipt describes an outcome this contract can actually route. A
+                        // contract with no truncation signal settles as malformed instead, so it
+                        // must not first log a receipt for a delivery it cannot report.
+                        if let Some(outcome) = synthesized {
+                            let receipt = review::truncation_receipt(
+                                &json!({review::HEAD_REVISION_FIELD: review.head_revision}),
+                                reason,
+                                &review.records,
+                            );
+                            control
+                                .emit(LiveOutput::new(
+                                    LiveOutputStream::Output,
+                                    format!("review_receipt {receipt}"),
+                                )?)
+                                .await?;
                             return Ok(Some(outcome));
                         }
                     }
@@ -764,6 +782,20 @@ fn review_rejection(
         }
     };
     (reason, review::correction_detail(reason, diagnostic))
+}
+
+/// The truncation label a contract actually declares. Fresh templates offer the three named
+/// outcomes; a saved graph may predate them and offer only `["false", "true"]`, so the first
+/// truthy label stands in rather than reporting a label none of its guards can read.
+fn truncation_label<'a>(labels: &'a NonEmptyEnumSet, reason: &'a str) -> Option<&'a str> {
+    if labels.values().iter().any(|label| label.as_str() == reason) {
+        return Some(reason);
+    }
+    labels
+        .values()
+        .iter()
+        .map(EnumLabel::as_str)
+        .find(|label| *label != "false")
 }
 
 #[cfg(test)]
@@ -1269,7 +1301,7 @@ fn closed_object_schema(properties: BTreeMap<String, Value>, required: Vec<Strin
 fn review_guidance(response: &NodeResponseContract, declared: Option<u32>) -> String {
     match response {
         NodeResponseContract::Verifier { diagnostic, .. }
-            if review::payload_has_findings(diagnostic) =>
+            if review::payload_has_criteria(diagnostic) =>
         {
             review::guidance(diagnostic, declared)
         }

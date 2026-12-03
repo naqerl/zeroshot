@@ -123,10 +123,12 @@ impl AttemptRecord {
     }
 }
 
-/// True when a declared payload contains a bounded verdict field anywhere in its structure.
+/// True when a declared payload contains a verdict volume field anywhere in its structure.
 ///
-/// Either `findings` or the compact per-criterion `criteria` array marks a review verdict, so a
-/// graph can adopt the compact contract without keeping the older finding list.
+/// Either the compact `criteria` array or the older `findings` list carries a review's verdict
+/// entries, so both are volume-capped once the contract is known to be a bounded review. This is
+/// not the bounded-review test: specialist review graphs also publish `findings` as ordinary
+/// output, and detection uses `payload_has_criteria`.
 pub(crate) fn payload_has_findings(payload: &PayloadType) -> bool {
     match payload {
         PayloadType::Record { fields } => fields.iter().any(|(name, field)| {

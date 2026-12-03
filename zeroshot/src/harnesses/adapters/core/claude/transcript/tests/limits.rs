@@ -112,7 +112,49 @@ fn accepts_more_than_the_old_cumulative_transcript_limit() {
     );
 }
 
-/// Claude Code reports an output-limit stop as `max_tokens`, where the other lanes say `length`.
+/// A stop reason belongs to the message that reported it. A later message that names no stop
+/// reason must not inherit an earlier `max_tokens` and be receipted as a length cut.
+#[test]
+fn a_new_message_clears_the_previous_messages_stop_reason() {
+    let mut bytes = Vec::new();
+    append_event(
+        &mut bytes,
+        json!({
+            "type":"assistant",
+            "session_id":"session-1",
+            "message":{
+                "id":"message-1",
+                "content":[{"type":"text","text":"{\"response\":{\"findings\":["}],
+                "stop_reason":"max_tokens"
+            }
+        }),
+    );
+    append_event(
+        &mut bytes,
+        json!({
+            "type":"assistant",
+            "session_id":"session-1",
+            "message":{
+                "id":"message-2",
+                "content":[{"type":"text","text":"{\"response\":{}}"}],
+                "stop_reason":serde_json::Value::Null
+            }
+        }),
+    );
+    append_event(&mut bytes, success(json!({}), "session-1"));
+
+    let decoded = decode(&bytes, 64 * 1024, None);
+    let result = match decoded.attempt {
+        ClaudeAttempt::Complete(result) => result,
+        ClaudeAttempt::Failed(_) => panic!("a delivered reply is not a provider failure"),
+    };
+    assert_eq!(
+        result.evidence.outcome,
+        crate::native_v2_runner::TurnOutcome::Complete
+    );
+    assert_eq!(result.evidence.stop_reason, None);
+}
+
 /// The lane names the shared length outcome itself, so a cut reply that is also an unterminated
 /// document is never receipted as unfinished.
 #[test]
