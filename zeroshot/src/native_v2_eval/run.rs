@@ -90,14 +90,6 @@ pub struct Verdict {
     pub id: String,
     pub pass: bool,
     pub reason: String,
-    /// Exit code the judge observed for this criterion's command.
-    ///
-    /// Only a criterion that declares a command has one, and there it is the evidence: the
-    /// reduction derives the pass from it and records a criterion with no code as unmeasured. The
-    /// judge never reports a code for a criterion it decided by reading the change, so a code that
-    /// arrives for one is dropped rather than scored.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
 }
 
 /// The complete input of one judge run.
@@ -281,7 +273,7 @@ pub struct SampleSummary {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verdicts: Vec<Verdict>,
-    /// The criteria this sample could not measure, with the capability each needed.
+    /// The criteria this sample had no evidence for because it delivered no head revision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmeasured: Vec<Unmeasured>,
     /// This sample's weighted pass rate; absent when it recorded no verdict.
@@ -314,10 +306,7 @@ pub struct ArmSummary {
     pub failed: u32,
     pub verdicts: u32,
     pub passed: u32,
-    /// Criterion measurements this arm's samples could not make, counted per sample.
-    ///
-    /// A criterion that declares a command counts here when the judge recorded no exit code for
-    /// it, so an unrun command is reported instead of scored as a failure.
+    /// Criterion measurements this arm could not make, counted over its samples.
     pub unmeasured: u32,
     /// Mean quality over every sample that recorded a verdict; absent when none did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -399,12 +388,6 @@ pub struct RunSummary {
     /// The exponents the efficiency figures were computed with.
     #[serde(default)]
     pub efficiency: EvalEfficiency,
-    /// Declared criteria that carry a shell command.
-    ///
-    /// Recorded so a report states the command-exclusion rule only for an eval that has command
-    /// criteria, and lists their exit codes only where they exist.
-    #[serde(default)]
-    pub command_criteria: u32,
     /// Catalog reference this eval declared for each runtime model identifier.
     ///
     /// Recorded beside the prices so the report names the mapping it priced instead of re-reading
@@ -830,13 +813,13 @@ pub(crate) fn document_digest(document: &EvalDocument) -> Result<String, EvalErr
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-/// One criterion the eval recorded as unmeasured, and the capability it would have needed.
+/// One criterion a sample could not measure because its judge had no range to read.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Unmeasured {
     /// The criterion that was never measured.
     pub id: String,
-    /// Why it could not be: `no evidence: ...` plus the missing capability.
+    /// Why it could not be: `no evidence: ...` plus what the sample was missing.
     pub reason: String,
 }
 
@@ -1022,11 +1005,12 @@ pub(crate) fn sample_summary(
     let judged = judged_criteria(document);
     let mut verdicts = Vec::new();
     if let Some(mut judge) = judge {
-        normalize_judge(&mut judge, &judged);
+        normalize_judge(&mut judge);
         verdicts = judge.verdicts;
         if judge.status == SampleStatus::Failed && !judged.is_empty() {
             // The judge is part of the measurement: a failed judge is a failed sample, not a
-            // success that merely lacks verdicts.
+            // success that merely lacks verdicts. A document that declares no criterion has no
+            // trait for a judge to decide, so it stays unmeasured rather than failed.
             status = SampleStatus::Failed;
             reason = Some(format!(
                 "judge run {} failed: {}",
@@ -1037,7 +1021,8 @@ pub(crate) fn sample_summary(
     }
     // A sample that delivered no head revision has no commit range for a judge to read, so every
     // criterion the judge would decide records its own missing-evidence reason rather than a score
-    // the judge never gave.
+    // the judge never gave. Nothing else leaves a declared criterion unmeasured: every criterion is
+    // judged from the change and from the evidence its description asks for.
     let mut unmeasured = Vec::new();
     if document.judge.is_some()
         && delivery
@@ -1046,34 +1031,19 @@ pub(crate) fn sample_summary(
             .is_none()
     {
         for criterion in &judged {
-            let command = criterion
-                .command
-                .as_deref()
-                .map_or_else(String::new, |command| {
-                    format!(", whose command {command:?} was therefore not run")
-                });
             unmeasured.push(Unmeasured {
                 id: criterion.id.clone(),
                 reason: format!(
                     "{NO_EVIDENCE_PREFIX}the sample delivered no head revision, so its judge had \
-                     no commit range to read for {:?}{command}",
+                     no commit range to read for {:?}",
                     criterion.id
                 ),
             });
         }
     }
-    // The command criteria are the judge's to run, so their outcome comes from the exit code it
-    // recorded. A command that recorded none is unmeasured: it cannot pass, and scoring it as a
-    // failure would blame the sample for evidence the eval never obtained.
-    let (verdicts, command_unmeasured) = measured_outcomes(&judged, verdicts);
-    for entry in command_unmeasured {
-        if !unmeasured.iter().any(|existing| existing.id == entry.id) {
-            unmeasured.push(entry);
-        }
-    }
     let score = {
         let recorded = verdicts.iter().collect::<Vec<_>>();
-        weighted_score(&judged, &recorded, &unmeasured)
+        weighted_score(&judged, &recorded)
     };
     SampleSummary {
         arm: arm.id.clone(),
@@ -1155,137 +1125,24 @@ const NO_EVIDENCE_PHRASES: &[&str] = &[
 
 /// Fail a judge that reported no verdict, so recording it cannot report an unscored sample.
 ///
-/// A command criterion is decided only by the exit code the judge recorded for it, because the code
-/// is the evidence an eval asks for and no description of the change can stand in for it. Any other
-/// trait's pass whose own reason says the evidence was unavailable is downgraded once: the trait did
-/// not pass, and the reason keeps the same `no evidence: ` prefix the judge's input used so the
+/// A pass whose own reason says the evidence was unavailable is downgraded once: the trait did not
+/// pass, and the reason keeps the same `no evidence: ` prefix the judge's input used so the
 /// aggregate distinguishes an unavailable change from a judged failure. A judge that recorded no
 /// verdicts keeps the existing failure, which is not a downgrade.
-pub(crate) fn normalize_judge(judge: &mut JudgeResult, criteria: &[EvalCriterion]) {
+pub(crate) fn normalize_judge(judge: &mut JudgeResult) {
     if judge.status == SampleStatus::Succeeded && judge.verdicts.is_empty() {
         judge.status = SampleStatus::Failed;
         judge.reason = Some("it recorded no verdicts".to_owned());
     }
     for verdict in &mut judge.verdicts {
-        let command = criteria
-            .iter()
-            .find(|criterion| criterion.id == verdict.id)
-            .and_then(|criterion| criterion.command.as_deref());
-        match command {
-            Some(command) => decide_by_exit_code(verdict, command),
-            None => {
-                // A code for a criterion that declares no command is evidence of nothing the eval
-                // asked for, so it is dropped instead of scored.
-                verdict.exit_code = None;
-                if verdict.pass && reports_no_evidence(&verdict.reason) {
-                    verdict.pass = false;
-                    let reason = verdict.reason.trim_start();
-                    if !reason.starts_with(NO_EVIDENCE_PREFIX) {
-                        verdict.reason = format!("{NO_EVIDENCE_PREFIX}{reason}");
-                    }
-                }
+        if verdict.pass && reports_no_evidence(&verdict.reason) {
+            verdict.pass = false;
+            let reason = verdict.reason.trim_start();
+            if !reason.starts_with(NO_EVIDENCE_PREFIX) {
+                verdict.reason = format!("{NO_EVIDENCE_PREFIX}{reason}");
             }
         }
         verdict.reason = bound_reason(&verdict.reason);
-    }
-}
-
-/// Reduce one command criterion's verdict to the exit code the judge recorded.
-///
-/// A zero code passes and any other code fails, and the reason names the command and its code so a
-/// reader can tell a measured fail from an unmeasured criterion. A verdict that recorded no code
-/// measured nothing: it is left as a non-pass here, and the sample reduction records the criterion
-/// as unmeasured rather than scoring it as a failure.
-///
-/// The reduction runs again whenever the report is regenerated from recorded evidence, so it reads
-/// the reason it wrote itself rather than appending to it.
-fn decide_by_exit_code(verdict: &mut Verdict, command: &str) {
-    let Some(code) = verdict.exit_code else {
-        verdict.pass = false;
-        return;
-    };
-    verdict.pass = code == 0;
-    let evidence = format!("command {command:?} exited {code}");
-    let stated = verdict.reason.trim();
-    // Prose that already follows this evidence is kept as it is, so reducing an already reduced
-    // verdict changes nothing.
-    let detail = stated
-        .strip_prefix(&evidence)
-        .map_or(stated, |rest| rest.trim_start_matches(':').trim());
-    // A pass has no story beyond the zero code, and prose that denies the code cannot stand beside
-    // it; a fail keeps the judge's account of what its run showed.
-    verdict.reason = if code == 0 || detail.is_empty() || reports_no_evidence(detail) {
-        evidence
-    } else {
-        format!("{evidence}: {detail}")
-    };
-}
-
-/// Split one sample's verdicts into what its commands measured and what they left unmeasured.
-///
-/// A command criterion belongs in exactly one of the two lists. It is measured only when its
-/// verdict recorded an exit code; a verdict without one, and a criterion the judge never answered,
-/// are unmeasured, with a reason that names the command and repeats the obstacle the judge stated.
-fn measured_outcomes(
-    criteria: &[EvalCriterion],
-    verdicts: Vec<Verdict>,
-) -> (Vec<Verdict>, Vec<Unmeasured>) {
-    let mut measured = Vec::with_capacity(verdicts.len());
-    let mut unmeasured = Vec::new();
-    let mut answered = BTreeSet::new();
-    for verdict in verdicts {
-        let command = criteria
-            .iter()
-            .find(|criterion| criterion.id == verdict.id)
-            .and_then(|criterion| criterion.command.as_deref());
-        answered.insert(verdict.id.clone());
-        match command {
-            Some(command) if verdict.exit_code.is_none() => unmeasured.push(Unmeasured {
-                id: verdict.id.clone(),
-                reason: format!(
-                    "{NO_EVIDENCE_PREFIX}the judge recorded no exit code for the command \
-                     {command:?} of criterion {:?}, so it measured nothing: {}",
-                    verdict.id,
-                    obstacle(&verdict.reason)
-                ),
-            }),
-            _ => measured.push(verdict),
-        }
-    }
-    // A command criterion the judge never answered was not run either, so it is unmeasured by the
-    // same rule rather than silently counting as not passed.
-    for criterion in criteria {
-        let Some(command) = criterion.command.as_deref() else {
-            continue;
-        };
-        if answered.contains(&criterion.id) {
-            continue;
-        }
-        unmeasured.push(Unmeasured {
-            id: criterion.id.clone(),
-            reason: format!(
-                "{NO_EVIDENCE_PREFIX}the judge recorded no verdict for the command {command:?} \
-                 of criterion {:?}, so it was not run",
-                criterion.id
-            ),
-        });
-    }
-    debug_assert!(
-        measured
-            .iter()
-            .all(|verdict| !unmeasured.iter().any(|entry| entry.id == verdict.id)),
-        "a measured criterion is never also reported as unmeasured"
-    );
-    (measured, unmeasured)
-}
-
-/// The obstacle a judge stated for a command it could not run, bounded and never empty.
-fn obstacle(reason: &str) -> String {
-    let stated = reason.trim();
-    if stated.is_empty() {
-        "the judge gave no reason".to_owned()
-    } else {
-        bound_reason(stated)
     }
 }
 
@@ -1403,31 +1260,26 @@ pub(crate) fn task(document: &EvalDocument) -> Result<String, EvalError> {
 
 /// Build the judge input for one sample.
 ///
-/// The criteria are the traits the judge decides: each declared criterion is one acceptance trait,
-/// sent to the judge as the JSON string its graph contract declares, and a criterion that declares
-/// a command carries that command so the judge can run it rather than guess at it. The judge is
-/// launched at the delivered revision, so it reads `baseRevision..tipRevision` itself and no patch
-/// is copied into the input, where it could only be truncated.
+/// The criteria are the traits the judge decides: every declared criterion is one acceptance
+/// trait, sent to the judge as the JSON string its graph contract declares. The judge is launched
+/// at the delivered revision, so it reads `baseRevision..tipRevision` itself and no patch is
+/// copied into the input, where it could only be truncated.
 pub(crate) fn judge_input(
     document: &EvalDocument,
     repository: &str,
     base: &str,
     tip: &str,
 ) -> Result<JudgeInput, EvalError> {
+    // A document that declares no criterion has no trait for a judge to decide. It is admitted,
+    // so the input names the range with an empty trait list rather than failing the pass.
     let criteria = judged_criteria(document);
     let traits = criteria
         .iter()
         .map(|criterion| {
-            let mut trait_ = serde_json::json!({
+            serde_json::json!({
                 "id": criterion.id,
                 "description": criterion.description.as_deref().unwrap_or_default(),
-            });
-            // A command-free criterion keeps its original two fields, so an eval that declares no
-            // command sends its judge exactly the traits it sent before.
-            if let Some(command) = &criterion.command {
-                trait_["command"] = Value::from(command.clone());
-            }
-            trait_
+            })
         })
         .collect::<Vec<_>>();
     Ok(JudgeInput {
@@ -1439,11 +1291,7 @@ pub(crate) fn judge_input(
     })
 }
 
-/// The criteria a judge decides: every declared criterion, command criteria included.
-///
-/// A command criterion is still the judge's to decide, because the judge is the process that runs
-/// the command in its own checkout; it reports the exit code and the reduction turns that code into
-/// the pass or the fail.
+/// The criteria a judge decides: every declared criterion.
 pub(crate) fn judged_criteria(document: &EvalDocument) -> Vec<EvalCriterion> {
     document.scoring.criteria.clone()
 }
@@ -1600,14 +1448,6 @@ pub(crate) fn summarize(
             time: weights.0,
             cost: weights.1,
         },
-        command_criteria: count(
-            document
-                .scoring
-                .criteria
-                .iter()
-                .filter(|criterion| criterion.command.is_some())
-                .count(),
-        ),
         models: document
             .scoring
             .pricing
@@ -1679,8 +1519,8 @@ fn arm_totals(arm: &EvalArm, samples: &[SampleSummary]) -> ArmTotals {
         .flat_map(|sample| sample.verdicts.iter())
         .collect::<Vec<_>>();
     let passed = verdicts.iter().filter(|verdict| verdict.pass).count();
-    // Unmeasured criteria are counted per sample and summed, so the arm states how much of its
-    // rubric the platform could not measure instead of hiding it in the mean.
+    // Unmeasured criteria belong to samples that delivered no range, so the arm states how many
+    // samples had no evidence rather than hiding them in the mean.
     let unmeasured = recorded
         .iter()
         .map(|sample| sample.unmeasured.len())
@@ -1841,27 +1681,18 @@ fn median(values: &[f64]) -> Option<f64> {
     })
 }
 
-/// Weighted pass rate over the criteria one sample could measure, using the eval's criteria.
+/// Weighted pass rate over one arm's recorded verdicts, using the eval's declared criteria.
 ///
-/// Every measurable criterion is in the denominator: a judge that omits one, or names one twice,
+/// Every declared criterion is in the denominator: a judge that omits one, or names one twice,
 /// cannot raise the score. Only the first verdict for an id contributes, and a missing verdict
-/// counts as not passed. A criterion that recorded no measurement is passed in `unmeasured` and
-/// leaves both the numerator and the denominator, because a command that never reported an exit
-/// code neither passed nor failed and must not dilute the rate it never took part in.
-pub(crate) fn weighted_score(
-    criteria: &[EvalCriterion],
-    verdicts: &[&Verdict],
-    unmeasured: &[Unmeasured],
-) -> Option<f64> {
+/// counts as not passed.
+pub(crate) fn weighted_score(criteria: &[EvalCriterion], verdicts: &[&Verdict]) -> Option<f64> {
     if criteria.is_empty() || verdicts.is_empty() {
         return None;
     }
     let mut total = 0.0;
     let mut passed = 0.0;
     for criterion in criteria {
-        if unmeasured.iter().any(|entry| entry.id == criterion.id) {
-            continue;
-        }
         total += criterion.weight;
         if verdicts
             .iter()
@@ -1924,24 +1755,12 @@ pub(crate) fn report(summary: &RunSummary) -> String {
     report.push('\n');
     let _ = writeln!(report, "## Definitions");
     report.push('\n');
-    if summary.command_criteria == 0 {
-        let _ = writeln!(
-            report,
-            "- Quality (Q): a sample's weighted pass rate over the eval's criteria, counting only \
-             the first verdict for each declared criterion and treating a criterion the judge \
-             omitted as not passed."
-        );
-    } else {
-        let _ = writeln!(
-            report,
-            "- Quality (Q): a sample's weighted pass rate over the eval's criteria, counting only \
-             the first verdict for each declared criterion and treating a criterion the judge \
-             omitted as not passed. A criterion that declares a command is measured only by the \
-             exit code the judge recorded for its run of that command; a command that recorded no \
-             exit code is unmeasured, which leaves both the numerator and the denominator, so an \
-             unrun command can neither pass nor fail a sample."
-        );
-    }
+    let _ = writeln!(
+        report,
+        "- Quality (Q): a sample's weighted pass rate over the eval's criteria, counting only the \
+         first verdict for each declared criterion and treating a criterion the judge omitted as not \
+         passed."
+    );
     let _ = writeln!(
         report,
         "- Time (T): seconds from claiming a sample's run to observing its terminal record, so the \
@@ -2112,27 +1931,10 @@ pub(crate) fn report(summary: &RunSummary) -> String {
     report.push('\n');
     let _ = writeln!(report, "## Verdicts");
     report.push('\n');
-    // A command criterion's evidence is its exit code, so an eval that has one gets that column and
-    // the others keep exactly the table they always had.
-    let exits = summary.command_criteria > 0;
-    if exits {
-        let _ = writeln!(
-            report,
-            "A trait whose command recorded no exit code is `unmeasured` rather than passed or \
-             failed, and it leaves the sample's quality rather than counting against it."
-        );
-        report.push('\n');
-        let _ = writeln!(
-            report,
-            "| Arm | Sample | Trait | Verdict | Exit code | Reason |"
-        );
-        let _ = writeln!(report, "| --- | --- | --- | --- | --- | --- |");
-    } else {
-        let _ = writeln!(report, "| Arm | Sample | Trait | Verdict | Reason |");
-        let _ = writeln!(report, "| --- | --- | --- | --- | --- |");
-    }
+    let _ = writeln!(report, "| Arm | Sample | Trait | Verdict | Reason |");
+    let _ = writeln!(report, "| --- | --- | --- | --- | --- |");
     for sample in &summary.samples {
-        if sample.verdicts.is_empty() && sample.unmeasured.is_empty() {
+        if sample.verdicts.is_empty() {
             // Verdicts are absent for two different reasons, and only one of them is a failure of
             // the sample: it either failed on its own, or it was never judged because the eval
             // declares no judge or the judge run recorded nothing.
@@ -2155,71 +1957,25 @@ pub(crate) fn report(summary: &RunSummary) -> String {
                     ("unjudged", "no judge configured for this eval")
                 }
             };
-            let _ = if exits {
-                writeln!(
-                    report,
-                    "| {} | {} | - | {verdict} | n/a | {} |",
-                    sample.arm,
-                    sample.sample,
-                    escape_cell(reason)
-                )
-            } else {
-                writeln!(
-                    report,
-                    "| {} | {} | - | {verdict} | {} |",
-                    sample.arm,
-                    sample.sample,
-                    escape_cell(reason)
-                )
-            };
+            let _ = writeln!(
+                report,
+                "| {} | {} | - | {verdict} | {} |",
+                sample.arm,
+                sample.sample,
+                escape_cell(reason)
+            );
             continue;
         }
         for verdict in &sample.verdicts {
-            if exits {
-                let _ = writeln!(
-                    report,
-                    "| {} | {} | {} | {} | {} | {} |",
-                    sample.arm,
-                    sample.sample,
-                    escape_cell(&verdict.id),
-                    if verdict.pass { "pass" } else { "fail" },
-                    exit_code(verdict),
-                    escape_cell(&verdict.reason)
-                );
-            } else {
-                let _ = writeln!(
-                    report,
-                    "| {} | {} | {} | {} | {} |",
-                    sample.arm,
-                    sample.sample,
-                    escape_cell(&verdict.id),
-                    if verdict.pass { "pass" } else { "fail" },
-                    escape_cell(&verdict.reason)
-                );
-            }
-        }
-        // A criterion nothing measured has no verdict, and the table still names it: leaving it out
-        // would read as an eval that never declared it.
-        for unmeasured in &sample.unmeasured {
-            if exits {
-                let _ = writeln!(
-                    report,
-                    "| {} | {} | {} | unmeasured | n/a | {} |",
-                    sample.arm,
-                    sample.sample,
-                    escape_cell(&unmeasured.id),
-                    escape_cell(&unmeasured.reason)
-                );
-            } else {
-                let _ = writeln!(
-                    report,
-                    "| {} | {} | {} | unmeasured | {} |",
-                    sample.arm,
-                    sample.sample,
-                    escape_cell(&unmeasured.id),
-                    escape_cell(&unmeasured.reason)
-                );
-            }
+            let _ = writeln!(
+                report,
+                "| {} | {} | {} | {} | {} |",
+                sample.arm,
+                sample.sample,
+                escape_cell(&verdict.id),
+                if verdict.pass { "pass" } else { "fail" },
+                escape_cell(&verdict.reason)
+            );
         }
     }
     let notes = notes(summary);
@@ -2241,17 +1997,6 @@ fn scored_samples(summary: &RunSummary, arm: &str) -> usize {
         .iter()
         .filter(|sample| sample.arm == arm && sample.score.is_some())
         .count()
-}
-
-/// The criteria one arm's samples left unmeasured, with how many samples left each one.
-fn unmeasured_by_criterion(summary: &RunSummary, arm: &str) -> Vec<(String, usize)> {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for sample in summary.samples.iter().filter(|sample| sample.arm == arm) {
-        for unmeasured in &sample.unmeasured {
-            *counts.entry(unmeasured.id.clone()).or_default() += 1;
-        }
-    }
-    counts.into_iter().collect()
 }
 
 /// The eval's model-to-catalog mapping, rendered as `identifier` → `reference` pairs.
@@ -2361,9 +2106,9 @@ fn notes(summary: &RunSummary) -> Vec<String> {
             ));
         }
         if arm.unmeasured > 0 {
-            // The recorded reasons say why each criterion was not measured: a command whose
-            // judge recorded no exit code, or a sample that delivered no range for its judge. The
-            // note repeats those reasons instead of asserting one cause for all of them.
+            // The recorded reasons say why each criterion was not measured: its sample delivered
+            // no range for its judge. The note repeats those reasons instead of asserting one
+            // cause for all of them.
             let mut causes: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
             for sample in summary.samples.iter().filter(|sample| sample.arm == arm.id) {
                 for unmeasured in &sample.unmeasured {
@@ -2396,34 +2141,6 @@ fn notes(summary: &RunSummary) -> Vec<String> {
                 arm.unmeasured,
                 explained.join("; ")
             ));
-        }
-        if summary.command_criteria > 0 {
-            // A command criterion is measured per sample, so the note says how much of the arm the
-            // missing evidence covers and which criteria it left out, rather than letting the arm's
-            // mean stand for a rubric it only partly measured.
-            let by_criterion = unmeasured_by_criterion(summary, &arm.id);
-            let samples = summary
-                .samples
-                .iter()
-                .filter(|sample| sample.arm == arm.id && !sample.unmeasured.is_empty())
-                .count();
-            if !by_criterion.is_empty() {
-                let listed = by_criterion
-                    .iter()
-                    .map(|(id, count)| {
-                        format!(
-                            "`{id}` in {count} sample{}",
-                            if *count == 1 { "" } else { "s" }
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                notes.push(format!(
-                    "arm `{}` left a criterion unmeasured in {} of its {} samples ({}), so its \
-                     quality covers only the criteria those samples measured",
-                    arm.id, samples, arm.samples, listed
-                ));
-            }
         }
         if arm.measured == 0 {
             notes.push(format!(
@@ -2472,9 +2189,9 @@ fn notes(summary: &RunSummary) -> Vec<String> {
             "platform capabilities this eval requests: a hosted run that creates and reports its \
              own delivery branch; and more than one verifier attempt per node, which the target \
              refuses with `run validation failed: executable node judge uses unsupported native-v2 \
-             attempt count 3`. The judge keeps one attempt and retries as fresh runs, so it does not \
-             depend on the last item, but a target that admitted more could retry one verified node \
-             in place"
+             attempt count 3`. The judge keeps one attempt and retries as fresh runs, so it does \
+             not depend on the last item, but a target that admitted more could retry one verified \
+             node in place"
                 .to_owned(),
         );
     }
@@ -2574,16 +2291,6 @@ fn ratio(value: Option<f64>) -> String {
 /// Keep one table cell on one line.
 fn escape_cell(value: &str) -> String {
     value.replace('|', "\\|").replace('\n', " ")
-}
-
-/// The exit code a verdict recorded, rendered as evidence rather than as a pass or a fail.
-///
-/// A criterion that declares no command has no exit code, and neither has a command criterion the
-/// judge could not run, so the cell says so instead of implying a zero.
-fn exit_code(verdict: &Verdict) -> String {
-    verdict
-        .exit_code
-        .map_or_else(|| "n/a".to_owned(), |code| code.to_string())
 }
 
 /// Publish one JSON artifact without replacing an earlier one.

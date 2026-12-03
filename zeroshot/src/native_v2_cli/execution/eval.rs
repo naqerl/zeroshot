@@ -633,10 +633,22 @@ where
         };
         let judge_directory = task.directory.join(JUDGE_DIRECTORY);
         let path = judge_directory.join(JUDGE_RESULT_ARTIFACT);
-        // The criteria the judge decides are every declared criterion: a command criterion is the
-        // judge's to measure, because the judge is the run that executes its command in the
-        // checkout and reports the exit code the reduction scores.
-        let criteria = artifacts::judged_criteria(self.document);
+        if artifacts::judged_criteria(self.document).is_empty() {
+            // The eval declares no criterion, so the judge has no trait to decide and no judge run
+            // is submitted.
+            let judge_result = JudgeResult {
+                run_id: String::new(),
+                status: SampleStatus::Failed,
+                verdicts: Vec::new(),
+                attempts: Vec::new(),
+                reason: Some(format!(
+                    "{}the eval declares no scoring criterion, so the judge had no trait to \
+                     decide",
+                    artifacts::NO_EVIDENCE_PREFIX
+                )),
+            };
+            return artifacts::write_json(&path, &judge_result).map_err(cli_error);
+        }
         let mut retry = false;
         let retired = self.journal.retired(&arm.id, index) == Some(RunStage::Judge);
         if let Some(recorded) = artifacts::read_result::<JudgeResult>(&path).map_err(cli_error)? {
@@ -793,9 +805,12 @@ where
                         reason: settled.reason,
                     };
                     if let Some(output) = settled.output {
-                        // A verdict must name a criterion this eval declared, whether the judge
-                        // decided it by reading the change or by running its command.
-                        match artifacts::verdicts(&output, &criteria) {
+                        // Only a declared criterion is addressable: a verdict naming any other id
+                        // is refused rather than counted toward the score.
+                        match artifacts::verdicts(
+                            &output,
+                            &artifacts::judged_criteria(self.document),
+                        ) {
                             Ok(verdicts) => judged.verdicts = verdicts,
                             // An unreadable answer costs this attempt like a failed run: the range
                             // is unchanged, so the stage asks again instead of aborting the pass.
@@ -811,7 +826,7 @@ where
                     judged
                 }
             };
-            artifacts::normalize_judge(&mut judged, &criteria);
+            artifacts::normalize_judge(&mut judged);
             let answered = judged.status == SampleStatus::Succeeded && !judged.verdicts.is_empty();
             attempts.push(JudgeAttempt {
                 run_id: judged.run_id.clone(),
