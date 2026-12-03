@@ -65,7 +65,7 @@ pub(super) fn command(
     files: &ProviderExecutionFiles,
     local_provider: Option<&provider::LocalProvider>,
 ) -> Result<ProcessSessionCommand, NodeRunnerError> {
-    validate_command_environment(config, invocation, local_provider)?;
+    check_command_environment(config, invocation, local_provider)?;
     let mut environment = process_environment(config, invocation, files, local_provider)?;
     crate::native_v2_capsule::provider_process::apply_execution_environment(
         &mut environment,
@@ -158,7 +158,7 @@ fn extend_command_environment(
     }
 }
 
-fn validate_command_environment(
+fn check_command_environment(
     config: &CopilotConfig,
     invocation: &DriverInvocation,
     local_provider: Option<&provider::LocalProvider>,
