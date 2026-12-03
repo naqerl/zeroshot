@@ -78,7 +78,7 @@ impl SqliteRunLedger {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RunLedgerError> {
         let path = path.as_ref();
         let connection = Connection::open(path).map_err(|error| {
-            storage_context(sqlite_error(error), None, || available_space(Some(path)))
+            storage_context(sqlite_error(error), None, || storage_evidence(Some(path)))
         })?;
         let path = match connection.path() {
             Some("") => None,
@@ -93,7 +93,7 @@ impl SqliteRunLedger {
         let connection = readonly::open(path.as_ref())?;
         let recorded_at = has_recorded_at_column(&connection.connection).map_err(|error| {
             storage_context(error, Some(&connection.connection), || {
-                available_space(connection.path.as_deref())
+                storage_evidence(connection.path.as_deref())
             })
         })?;
         Ok(Self {
@@ -118,7 +118,7 @@ impl SqliteRunLedger {
         })();
         initialized.map_err(|error| {
             storage_context(error, Some(&connection), || {
-                available_space(path.as_deref())
+                storage_evidence(path.as_deref())
             })
         })?;
         Ok(Self {
@@ -179,7 +179,7 @@ impl SqliteRunLedger {
         tokio::task::spawn_blocking(move || {
             operation(&mut connection.connection).map_err(|error| {
                 storage_context(error, Some(&connection.connection), || {
-                    available_space(connection.path.as_deref())
+                    storage_evidence(connection.path.as_deref())
                 })
             })
         })
@@ -802,27 +802,178 @@ fn system_error(mut error: RunLedgerError, connection: &Connection) -> RunLedger
 fn storage_context(
     error: RunLedgerError,
     connection: Option<&Connection>,
-    measure_space: impl FnOnce() -> Option<u64>,
+    measure_evidence: impl FnOnce() -> crate::v2_run_ledger::storage_failure::StorageEvidence,
 ) -> RunLedgerError {
     let mut error = match connection {
         Some(connection) => system_error(error, connection),
         None => error,
     };
     if let RunLedgerError::SqliteStorage(failure) = &mut error {
-        failure.available_bytes = measure_space();
+        failure.apply(measure_evidence());
     }
     error
 }
 
-fn available_space(path: Option<&Path>) -> Option<u64> {
-    let path = std::path::absolute(path?).ok()?;
+fn storage_evidence(path: Option<&Path>) -> crate::v2_run_ledger::storage_failure::StorageEvidence {
+    use crate::v2_run_ledger::storage_failure::StorageEvidence;
+    let Some(path) = path.and_then(|path| std::path::absolute(path).ok()) else {
+        return StorageEvidence::default();
+    };
     // A failed open may not have created the database. Use its immediate parent,
     // never an ancestor on a potentially different volume.
     let volume = match std::fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.parent()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            path.parent().unwrap_or(&path)
+        }
         _ => &path,
     };
-    fs2::available_space(volume).ok()
+    let mount = volume_mount_point(volume);
+    StorageEvidence {
+        available_bytes: fs2::available_space(volume).ok(),
+        volume_total_bytes: fs2::total_space(volume).ok(),
+        volume_mount_point: mount.clone(),
+        occupants: mount
+            .as_deref()
+            .map(|mount| largest_occupants(mount, &path))
+            .unwrap_or_default(),
+    }
+}
+
+fn volume_mount_point(path: &Path) -> Option<PathBuf> {
+    let mut current = if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+        std::path::absolute(path).ok()?
+    } else {
+        std::path::absolute(path.parent()?).ok()?
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let device = std::fs::metadata(&current).ok()?.dev();
+        while let Some(parent) = current.parent() {
+            if std::fs::metadata(parent)
+                .map(|metadata| metadata.dev())
+                .ok()
+                == Some(device)
+            {
+                current = parent.to_path_buf();
+            } else {
+                break;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        current = current
+            .components()
+            .take_while(|component| !matches!(component, Component::Normal(_)))
+            .collect();
+        if current.as_os_str().is_empty() {
+            current = PathBuf::from(path.ancestors().last()?);
+        }
+    }
+    Some(current)
+}
+
+/// Bounded direct-occupant sizes keep diagnosis cheap even when the volume is huge.
+fn largest_occupants(
+    volume: &Path,
+    ledger: &Path,
+) -> Vec<crate::v2_run_ledger::storage_failure::StorageOccupant> {
+    use crate::v2_run_ledger::storage_failure::StorageOccupant;
+    const MAX_OCCUPANTS: usize = 3;
+    const MAX_SCAN_ENTRIES: usize = 20_000;
+    const MAX_NAME_BYTES: usize = 128;
+
+    let mut budget = MAX_SCAN_ENTRIES;
+    let Ok(entries) = std::fs::read_dir(volume) else {
+        return Vec::new();
+    };
+    let ledger_name = ledger.file_name();
+    let mut occupants = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            // Occupants are diagnostics, never the run's private ledger identity or sidecars.
+            let name = entry.file_name();
+            let private = ledger_name.is_some_and(|ledger_name| {
+                if name == ledger_name {
+                    return true;
+                }
+                ["-journal", "-wal", "-shm"].iter().any(|suffix| {
+                    let mut sidecar = ledger_name.to_os_string();
+                    sidecar.push(suffix);
+                    name == sidecar
+                })
+            });
+            !private
+        })
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = if name.len() > MAX_NAME_BYTES {
+                let mut end = MAX_NAME_BYTES;
+                while !name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}…", &name[..end])
+            } else {
+                name
+            };
+            let bytes = entry
+                .file_type()
+                .ok()
+                .filter(|kind| !kind.is_symlink())
+                .map(|kind| {
+                    if kind.is_dir() {
+                        directory_bytes(&entry.path(), 0, &mut budget)
+                    } else if kind.is_file() {
+                        entry.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(0);
+            StorageOccupant { name, bytes }
+        })
+        .collect::<Vec<_>>();
+    occupants.sort_by(|left, right| {
+        right
+            .bytes
+            .cmp(&left.bytes)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    occupants.truncate(MAX_OCCUPANTS);
+    occupants
+}
+
+fn directory_bytes(path: &Path, depth: usize, budget: &mut usize) -> u64 {
+    const MAX_DEPTH: usize = 8;
+    if depth >= MAX_DEPTH || *budget == 0 {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut bytes = 0_u64;
+    for entry in entries.filter_map(Result::ok) {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            bytes = bytes.saturating_add(directory_bytes(&entry.path(), depth + 1, budget));
+        } else if kind.is_file()
+            && let Ok(metadata) = entry.metadata()
+        {
+            bytes = bytes.saturating_add(metadata.len());
+        }
+    }
+    bytes
 }
 
 #[cfg(test)]

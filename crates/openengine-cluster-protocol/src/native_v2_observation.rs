@@ -139,6 +139,9 @@ pub struct RunMetadata {
     /// Confirmed native delivery evidence, independent of the graph's terminal output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_receipt: Option<serde_json::Value>,
+    /// Run-scoped ref that retains a worker commit after a failed run. Never the PR branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salvaged_ref: Option<String>,
 }
 
 /// One currently active graph-leaf execution.

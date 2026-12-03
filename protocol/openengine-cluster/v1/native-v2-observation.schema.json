@@ -1694,6 +1694,13 @@
         "deliveryReceipt": {
           "description": "Confirmed native delivery evidence, independent of the graph's terminal output."
         },
+        "salvagedRef": {
+          "description": "Run-scoped ref that retains a worker commit after a failed run. Never the PR branch.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "tokenUsage": {
           "anyOf": [
             {

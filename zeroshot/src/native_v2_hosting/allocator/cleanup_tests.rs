@@ -67,6 +67,7 @@ impl CleanupFixture {
             portable_processes: false,
             _loss_sender: loss,
             cleanup_turn: Mutex::new(false),
+            retention: OnceLock::new(),
         });
         let active = Mutex::new(BTreeMap::from([(run_id.clone(), state.clone())]));
         Self {

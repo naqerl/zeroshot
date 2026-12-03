@@ -362,6 +362,10 @@ impl Drop for LiveExecutionRegistration {
 
 #[async_trait]
 impl LiveOutputRegistrar for NativeV2Observability {
+    async fn record_salvage(&self, run_id: &RunId, reference: &str) {
+        self.runtime.record_salvage(run_id, reference);
+    }
+
     async fn register(
         &self,
         reference: &ExecutionRef,
