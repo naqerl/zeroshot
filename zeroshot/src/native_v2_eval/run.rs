@@ -273,7 +273,7 @@ pub struct SampleSummary {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verdicts: Vec<Verdict>,
-    /// The criteria this sample could not measure, with the capability each needed.
+    /// The criteria this sample had no evidence for because it delivered no head revision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmeasured: Vec<Unmeasured>,
     /// This sample's weighted pass rate; absent when it recorded no verdict.
@@ -813,13 +813,13 @@ pub(crate) fn document_digest(document: &EvalDocument) -> Result<String, EvalErr
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-/// One criterion the eval recorded as unmeasured, and the capability it would have needed.
+/// One criterion a sample could not measure because its judge had no range to read.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Unmeasured {
     /// The criterion that was never measured.
     pub id: String,
-    /// Why it could not be: `no evidence: ...` plus the missing capability.
+    /// Why it could not be: `no evidence: ...` plus what the sample was missing.
     pub reason: String,
 }
 
@@ -1009,8 +1009,8 @@ pub(crate) fn sample_summary(
         verdicts = judge.verdicts;
         if judge.status == SampleStatus::Failed && !judged.is_empty() {
             // The judge is part of the measurement: a failed judge is a failed sample, not a
-            // success that merely lacks verdicts. A document whose criteria are all commands has
-            // no trait for a judge to decide, so it stays unmeasured rather than failed.
+            // success that merely lacks verdicts. A document that declares no criterion has no
+            // trait for a judge to decide, so it stays unmeasured rather than failed.
             status = SampleStatus::Failed;
             reason = Some(format!(
                 "judge run {} failed: {}",
@@ -1019,13 +1019,11 @@ pub(crate) fn sample_summary(
             ));
         }
     }
-    // A command-declared criterion is never judged: this eval runs entirely on the platform, which
-    // cannot execute a local gate, so the criterion is recorded as unmeasured rather than silently
-    // passed, failed, or left to a judge that never saw it run.
-    let mut unmeasured = unmeasured_criteria(document);
     // A sample that delivered no head revision has no commit range for a judge to read, so every
     // criterion the judge would decide records its own missing-evidence reason rather than a score
-    // the judge never gave.
+    // the judge never gave. Nothing else leaves a declared criterion unmeasured: every criterion is
+    // judged from the change and from the evidence its description asks for.
+    let mut unmeasured = Vec::new();
     if document.judge.is_some()
         && delivery
             .as_ref()
@@ -1262,19 +1260,18 @@ pub(crate) fn task(document: &EvalDocument) -> Result<String, EvalError> {
 
 /// Build the judge input for one sample.
 ///
-/// The criteria are the traits the judge decides: each judged criterion is one acceptance trait,
-/// sent to the judge as the JSON string its graph contract declares. The judge is launched at the
-/// delivered revision, so it reads `baseRevision..tipRevision` itself and no patch is copied into
-/// the input, where it could only be truncated.
+/// The criteria are the traits the judge decides: every declared criterion is one acceptance
+/// trait, sent to the judge as the JSON string its graph contract declares. The judge is launched
+/// at the delivered revision, so it reads `baseRevision..tipRevision` itself and no patch is
+/// copied into the input, where it could only be truncated.
 pub(crate) fn judge_input(
     document: &EvalDocument,
     repository: &str,
     base: &str,
     tip: &str,
 ) -> Result<JudgeInput, EvalError> {
-    // A document whose criteria are all commands has no trait for a judge to decide. It is admitted,
-    // so the input names the range with an empty trait list rather than failing the pass: the
-    // reduction records those criteria as unmeasured on its own.
+    // A document that declares no criterion has no trait for a judge to decide. It is admitted,
+    // so the input names the range with an empty trait list rather than failing the pass.
     let criteria = judged_criteria(document);
     let traits = criteria
         .iter()
@@ -1294,34 +1291,9 @@ pub(crate) fn judge_input(
     })
 }
 
-/// The criteria a judge decides: every declared criterion that names no command.
+/// The criteria a judge decides: every declared criterion.
 pub(crate) fn judged_criteria(document: &EvalDocument) -> Vec<EvalCriterion> {
-    document
-        .scoring
-        .criteria
-        .iter()
-        .filter(|criterion| criterion.command.is_none())
-        .cloned()
-        .collect()
-}
-
-/// The criteria this platform cannot measure, with the capability each one would need.
-pub(crate) fn unmeasured_criteria(document: &EvalDocument) -> Vec<Unmeasured> {
-    document
-        .scoring
-        .criteria
-        .iter()
-        .filter(|criterion| criterion.command.is_some())
-        .map(|criterion| Unmeasured {
-            id: criterion.id.clone(),
-            reason: format!(
-                "{NO_EVIDENCE_PREFIX}the criterion {:?} is declared as a command, and running a \
-                 gate command in a sample's checkout is not a capability this eval's platform \
-                 target has; the command was not run, so the criterion is unmeasured",
-                criterion.id
-            ),
-        })
-        .collect()
+    document.scoring.criteria.clone()
 }
 
 /// Parse the verdicts a judge run returned, failing on a malformed or unaddressable judge output.
@@ -1547,8 +1519,8 @@ fn arm_totals(arm: &EvalArm, samples: &[SampleSummary]) -> ArmTotals {
         .flat_map(|sample| sample.verdicts.iter())
         .collect::<Vec<_>>();
     let passed = verdicts.iter().filter(|verdict| verdict.pass).count();
-    // Unmeasured criteria are counted per sample and summed, so the arm states how much of its
-    // rubric the platform could not measure instead of hiding it in the mean.
+    // Unmeasured criteria belong to samples that delivered no range, so the arm states how many
+    // samples had no evidence rather than hiding them in the mean.
     let unmeasured = recorded
         .iter()
         .map(|sample| sample.unmeasured.len())
@@ -2134,9 +2106,9 @@ fn notes(summary: &RunSummary) -> Vec<String> {
             ));
         }
         if arm.unmeasured > 0 {
-            // The recorded reasons say why each criterion was not measured: a gate command this
-            // platform cannot run, or a sample that delivered no range for its judge. The note
-            // repeats those reasons instead of asserting one cause for all of them.
+            // The recorded reasons say why each criterion was not measured: its sample delivered
+            // no range for its judge. The note repeats those reasons instead of asserting one
+            // cause for all of them.
             let mut causes: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
             for sample in summary.samples.iter().filter(|sample| sample.arm == arm.id) {
                 for unmeasured in &sample.unmeasured {
@@ -2214,13 +2186,12 @@ fn notes(summary: &RunSummary) -> Vec<String> {
         // The capabilities this design needs and the target lacks are requested here rather than
         // simulated on the operator's machine: the report is the channel back to the platform.
         notes.push(
-            "platform capabilities this eval requests: a hosted run that executes one declared \
-             command and returns its exit code with bounded output, so a gate criterion can be \
-             measured; a hosted run that creates and reports its own delivery branch; and more \
-             than one verifier attempt per node, which the target refuses with `run validation \
-             failed: executable node judge uses unsupported native-v2 attempt count 3`. The judge \
-             keeps one attempt and retries as fresh runs, so it does not depend on the last item, \
-             but a target that admitted more could retry one verified node in place"
+            "platform capabilities this eval requests: a hosted run that creates and reports its \
+             own delivery branch; and more than one verifier attempt per node, which the target \
+             refuses with `run validation failed: executable node judge uses unsupported native-v2 \
+             attempt count 3`. The judge keeps one attempt and retries as fresh runs, so it does \
+             not depend on the last item, but a target that admitted more could retry one verified \
+             node in place"
                 .to_owned(),
         );
     }

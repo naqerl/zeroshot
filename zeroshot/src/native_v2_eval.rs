@@ -210,19 +210,13 @@ impl EvalEfficiency {
 pub struct EvalCriterion {
     /// Stable criterion identifier.
     pub id: String,
-    /// Optional explanation shown to the judge.
+    /// Optional explanation shown to the judge, including what would produce this criterion's
+    /// evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Positive criterion weight.
     #[serde(default = "default_weight")]
     pub weight: f64,
-    /// Command that would produce this criterion's evidence.
-    ///
-    /// A command-declared criterion is never judged: the platform this eval runs on has no
-    /// capability to execute a gate, so the criterion is recorded as unmeasured instead of being
-    /// silently passed or failed by a judge that never saw it run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
 }
 
 /// Stable listing row for one stored eval.

@@ -634,16 +634,16 @@ where
         let judge_directory = task.directory.join(JUDGE_DIRECTORY);
         let path = judge_directory.join(JUDGE_RESULT_ARTIFACT);
         if artifacts::judged_criteria(self.document).is_empty() {
-            // Every criterion is a command and this eval runs no command, so no judge is submitted.
-            // The reduction records each of those criteria as unmeasured.
+            // The eval declares no criterion, so the judge has no trait to decide and no judge run
+            // is submitted.
             let judge_result = JudgeResult {
                 run_id: String::new(),
                 status: SampleStatus::Failed,
                 verdicts: Vec::new(),
                 attempts: Vec::new(),
                 reason: Some(format!(
-                    "{}every scoring criterion is declared as a command this platform cannot run, \
-                     so the judge had no trait to decide",
+                    "{}the eval declares no scoring criterion, so the judge had no trait to \
+                     decide",
                     artifacts::NO_EVIDENCE_PREFIX
                 )),
             };
@@ -805,8 +805,8 @@ where
                         reason: settled.reason,
                     };
                     if let Some(output) = settled.output {
-                        // Only a criterion a judge decides is addressable: a command criterion is
-                        // recorded unmeasured, so a verdict claiming it would double-count.
+                        // Only a declared criterion is addressable: a verdict naming any other id
+                        // is refused rather than counted toward the score.
                         match artifacts::verdicts(
                             &output,
                             &artifacts::judged_criteria(self.document),

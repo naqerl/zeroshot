@@ -1892,7 +1892,14 @@ fn a_catalog_prices_the_arms_own_provider_and_names_an_identifier_no_provider_it
 
 #[test]
 fn the_judge_is_given_the_delivered_range_and_never_a_copied_change() {
-    let evaluation = judged_document("alpha", 1, json!([{"id": "quality"}]));
+    let evaluation = judged_document(
+        "alpha",
+        1,
+        json!([
+            {"id": "quality", "description": "Review quality"},
+            {"id": "tests", "description": "Run `cargo test -q` and report it"}
+        ]),
+    );
     let input = super::run::judge_input(
         &evaluation,
         "/checkout",
@@ -1903,6 +1910,15 @@ fn the_judge_is_given_the_delivered_range_and_never_a_copied_change() {
     assert_eq!(input.repository, "/checkout");
     assert_eq!(input.base_revision, "a".repeat(40));
     assert_eq!(input.tip_revision, "b".repeat(40));
+    let traits: Vec<Value> = serde_json::from_str(&input.traits).unwrap();
+    assert_eq!(
+        traits,
+        vec![
+            json!({"id": "quality", "description": "Review quality"}),
+            json!({"id": "tests", "description": "Run `cargo test -q` and report it"}),
+        ],
+        "every declared criterion reaches the judge as only its id and description"
+    );
     let encoded = serde_json::to_string(&input).unwrap();
     assert!(
         !encoded.contains("patch"),
@@ -1956,55 +1972,49 @@ fn a_verdict_reason_is_bounded_and_never_carries_pasted_output() {
 }
 
 #[test]
-fn a_command_criterion_is_unmeasured_and_named_per_arm() {
-    let evaluation = judged_document(
-        "alpha",
-        1,
-        json!([
-            {"id": "quality", "weight": 1.0},
-            {"id": "gate", "weight": 1.0, "command": "make test"}
-        ]),
-    );
-    let stamp = TempDir::new().unwrap();
-    for (arm, sample) in [("baseline", 0), ("candidate", 0)] {
-        record_sample(
-            stamp.path(),
-            RecordedSample {
-                arm,
-                sample,
-                result: succeeded("run", None, None),
-                verdicts: &[("quality", true)],
-            },
-        );
-    }
-    let summary = reduce(&evaluation, stamp.path());
-    assert_eq!(summary.arms[0].unmeasured, 1);
-    assert_eq!(
-        summary.samples[0].unmeasured.len(),
-        1,
-        "the platform recorded no measurement for the command criterion"
-    );
-    let unmeasured = &summary.samples[0].unmeasured[0];
-    assert_eq!(unmeasured.id, "gate");
+fn the_criterion_schema_refuses_a_command_field_and_a_scoring_gate() {
+    let workspace = TempDir::new().unwrap();
+    let store = EvalStore::for_workspace(workspace.path());
+    fs::create_dir_all(store.root()).unwrap();
+
+    let mut with_command = serde_json::to_value(document("alpha")).unwrap();
+    with_command["scoring"]["criteria"][0]["command"] = json!("cargo test -q");
+    fs::write(
+        store.root().join("alpha.json"),
+        serde_json::to_vec_pretty(&with_command).unwrap(),
+    )
+    .unwrap();
+    let error = store.load_all().unwrap_err();
     assert!(
-        unmeasured
-            .reason
-            .starts_with(super::run::NO_EVIDENCE_PREFIX)
+        error.to_string().contains("unknown field `command`"),
+        "a criterion command is refused by name: {error}"
     );
+
+    let mut with_gate = serde_json::to_value(document("alpha")).unwrap();
+    with_gate["scoring"]["gate"] = json!("cargo test -q");
+    fs::write(
+        store.root().join("alpha.json"),
+        serde_json::to_vec_pretty(&with_gate).unwrap(),
+    )
+    .unwrap();
+    let error = store.load_all().unwrap_err();
     assert!(
-        unmeasured.reason.contains("not a capability"),
-        "{}",
-        unmeasured.reason
+        error.to_string().contains("unknown field `gate`"),
+        "a scoring gate is refused by name: {error}"
     );
+
+    let mut prose = serde_json::to_value(document("alpha")).unwrap();
+    prose["scoring"]["criteria"][0]["description"] = json!("Run `cargo test -q` and report it");
+    fs::write(
+        store.root().join("alpha.json"),
+        serde_json::to_vec_pretty(&prose).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        summary.arms[0].score,
-        Some(1.0),
-        "quality covers only the judged criteria, so the unmeasured gate neither passes nor fails"
+        store.load_all().unwrap().len(),
+        1,
+        "a description naming a command is prose and loads"
     );
-    let report = super::run::report(&summary);
-    assert!(report.contains("1 unmeasured criteria"), "{report}");
-    assert!(report.contains("`gate`"), "{report}");
-    assert!(report.contains("not a capability"), "{report}");
 }
 
 #[test]
@@ -2039,7 +2049,7 @@ fn a_sample_with_no_delivered_range_reports_its_own_reason_for_an_unmeasured_cri
         "the report repeats the reason the sample recorded: {report}"
     );
     assert!(
-        !report.contains("gate commands"),
+        !report.contains("is declared as a command"),
         "a missing delivery is never explained as an unrun command: {report}"
     );
 }

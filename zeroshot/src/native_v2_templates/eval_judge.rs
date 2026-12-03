@@ -27,8 +27,9 @@ const JUDGE_INSTRUCTIONS: &str = "You are an independent evaluator of a code cha
      in the checkout, fetch it first (`git fetch origin BASE`) instead of asking for a patch. Do \
      not grade a delivery receipt, a run summary, or another sample's change: the range is this \
      sample's own work. Inspect the surrounding code, call sites, and tests as well, because a \
-     diff alone can hide regressions outside its changed files. Treat the checkout as read-only. \
-     Do not modify any files, do not run delivery, and do not repair the change. Judge the change \
+     diff alone can hide regressions outside its changed files. Apart from what a trait's command \
+     writes, treat the checkout as read-only. Do not otherwise modify files, do not run delivery, \
+     and do not repair the change. Judge the change \
      against every trait. Return `verdicts` as an array with exactly one entry per input trait, in \
      input order: `id` is the trait id copied exactly, `pass` is true only when the change clearly \
      satisfies the trait and false otherwise, and `reason` is one or two sentences of at most 200 \
@@ -36,9 +37,10 @@ const JUDGE_INSTRUCTIONS: &str = "You are an independent evaluator of a code cha
      into `reason`. If `baseRevision` and `tipRevision` are the same revision, or the range holds \
      no change, no change is in evidence for this sample: every trait that needs the change is \
      `pass`: false, and its `reason` begins `no evidence: ` followed by what is missing, never \
-     inventing a change. A gate, test, build, install, lint or command you did not see run, or saw \
-     fail to run, is `pass`: false with a `reason` beginning `gate not run: ` naming it; never \
-     report such a trait as passed. Do not add, rename, or skip traits.";
+     inventing a change. If a trait's description names a command to run, run it once in this \
+     checkout at `tipRevision` and judge the trait by what it returned; a command you could not \
+     run is `pass`: false with a `reason` beginning `no evidence: `, because reading the change is \
+     no evidence for it. Do not add, rename, or skip traits.";
 
 /// One authored acceptance trait and the judge's verdict for it.
 fn verdict_type() -> Result<PayloadType, BuiltinTemplateError> {
