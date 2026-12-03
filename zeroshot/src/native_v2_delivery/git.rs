@@ -273,6 +273,18 @@ impl SystemGit {
         Ok(())
     }
 
+    /// Reads the exact current commit without requiring an idle merge state.
+    pub(crate) async fn head_commit(&self, workspace: &Path) -> Result<String, GitError> {
+        let head = self
+            .require_success(workspace, &["rev-parse", "HEAD"])
+            .await?;
+        let revision = head.stdout().trim().to_owned();
+        if !valid_revision(&revision) || head.stdout_truncated() {
+            return Err(GitError::InvalidRevision);
+        }
+        Ok(revision)
+    }
+
     pub(crate) async fn workspace_state(
         &self,
         workspace: &Path,

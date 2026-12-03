@@ -54,6 +54,7 @@ pub(super) fn final_preflight(
                     .delivery_execution
                     .and_then(|id| snapshot.execution_output(id))
                     .cloned(),
+                salvaged_ref: snapshot.salvaged_ref.clone(),
             },
         },
         controller: None,

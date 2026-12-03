@@ -55,6 +55,15 @@ impl SourceDeliveryAuthority for GitDeliveryAuthority {
             .push(&request.head_branch, &request.head_revision, credential)
             .await
     }
+    async fn push_retention_ref(
+        &self,
+        request: &SourceRetentionRefRequest,
+        credential: SourceDeliveryCredential<'_>,
+    ) -> Result<(), SourceDeliveryError> {
+        self.transport
+            .push_ref(&request.reference, &request.revision, credential)
+            .await
+    }
     async fn open_or_update_review(
         &self,
         _request: &SourceReviewRequest,

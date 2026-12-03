@@ -145,8 +145,9 @@ impl PortableRunEngine {
                     }
                     let _ = writeln!(
                         std::io::stderr(),
-                        "run {} runtime_failed: {details}",
-                        run_id.as_str()
+                        "run {} {}: {details}",
+                        run_id.as_str(),
+                        crate::native_v2_supervisor::terminal_failure_reason(&public_cause)
                     );
                     observability.runtime_failed_with_cause(&run_id, &public_cause);
                     observability.refresh_runtime(&run_id).await;
@@ -198,7 +199,7 @@ fn record_runtime_failure(
     // environment value, or arbitrary SQLite query/trigger text here.
     diagnostics.record(NewOperatorDiagnostic {
         run_id: run_id.clone(),
-        code: "runtime_failed",
+        code: crate::native_v2_supervisor::terminal_failure_reason(&details),
         operation,
         exit_status: None,
         stdout: String::new(),
@@ -238,6 +239,10 @@ struct PortableRuntimeCleanup(Arc<dyn CapsuleCleanup>);
 
 #[async_trait]
 impl crate::native_v2_supervisor::RunRuntimeCleanup for PortableRuntimeCleanup {
+    async fn salvage(&self) -> Result<Option<String>, String> {
+        self.0.salvage().await
+    }
+
     async fn cleanup(
         &self,
         exit: RunRuntimeExit,

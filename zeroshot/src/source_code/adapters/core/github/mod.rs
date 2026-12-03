@@ -18,9 +18,10 @@ use crate::native_v2_delivery::{
     SourceReconciliationOutcome, SourceDeliveryError, SourceChecks, SourceConflictOutcome,
     SourceConflictRequest, SourceDeliveryCredential, SourceDeliveryAuthority,
     SourceHeadSynchronization, SourceHeadUpdateOutcome, SourceMergeRequestOutcome,
-    SourceMergeWithdrawal, SourcePushRequest, SourceReviewObservation, SourceReviewReceipt,
-    SourceReviewRequest, SourceReviewFeedback, SourceReviewFeedbackItem, SourceReviewState,
-    SourceTargetIntegration, SourceTargetReconciliation, valid_head_update, valid_revision,
+    SourceMergeWithdrawal, SourcePushRequest, SourceRetentionRefRequest, SourceReviewObservation,
+    SourceReviewReceipt, SourceReviewRequest, SourceReviewFeedback, SourceReviewFeedbackItem,
+    SourceReviewState, SourceTargetIntegration, SourceTargetReconciliation, valid_head_update,
+    valid_revision,
 };
 
 mod access;
@@ -513,6 +514,14 @@ impl SourceDeliveryAuthority for GhCliDeliveryAuthority {
         credential: SourceDeliveryCredential<'_>,
     ) -> Result<(), SourceDeliveryError> {
         push::push_branch(self, request, credential).await
+    }
+
+    async fn push_retention_ref(
+        &self,
+        request: &SourceRetentionRefRequest,
+        credential: SourceDeliveryCredential<'_>,
+    ) -> Result<(), SourceDeliveryError> {
+        push::push_retention_ref(self, request, credential).await
     }
 
     async fn open_or_update_review(

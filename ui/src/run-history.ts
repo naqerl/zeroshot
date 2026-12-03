@@ -26,7 +26,7 @@ export type RunTerminal =
 type RunTerminalSynopsis = { status: 'succeeded' } | { status: 'failed'; reason: string };
 export type RuntimeFailure = {
   atCursor: string;
-  reason: 'runtime_failed' | 'runtime_lost';
+  reason: 'runtime_failed' | 'runtime_lost' | 'storage_failed';
   context?: FailureContext | null;
 };
 export type RunSummary = {

@@ -170,3 +170,52 @@ async fn runtime_cleanup_failure_retains_actual_node_errors_without_settling_the
         }));
     }
 }
+
+struct SalvagingCleanup {
+    order: Arc<StdMutex<Vec<&'static str>>>,
+}
+
+#[async_trait]
+impl RunRuntimeCleanup for SalvagingCleanup {
+    async fn salvage(&self) -> Result<Option<String>, String> {
+        self.order.lock().assert_value().push("salvage");
+        Ok(Some("refs/zeroshot/runs/run-supervisor-test".to_owned()))
+    }
+
+    async fn cleanup(&self, _exit: RunRuntimeExit) -> Result<(), RuntimeCleanupUnavailable> {
+        self.order.lock().assert_value().push("cleanup");
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn retention_ref_is_recorded_before_cleanup_destroys_the_workspace() {
+    let mut harness = harness(
+        graph(
+            sequence(vec![step("worker", 1_000), succeed("done")], null_type()),
+            null_type(),
+        ),
+        Value::Null,
+        FakeDriver::default(),
+    )
+    .await;
+    let order = Arc::new(StdMutex::new(Vec::new()));
+    harness.supervisor.runtime_cleanup = Some(Arc::new(SalvagingCleanup {
+        order: order.clone(),
+    }));
+    harness
+        .supervisor
+        .fail_runtime("run ledger SQLite storage failed: disk is full", || {})
+        .await
+        .assert_value();
+    assert_eq!(*order.lock().assert_value(), vec!["salvage", "cleanup"]);
+    let stored = stored_run(&harness.ledger).await;
+    assert_eq!(
+        stored.snapshot.salvaged_ref.as_deref(),
+        Some("refs/zeroshot/runs/run-supervisor-test")
+    );
+    assert!(matches!(
+        stored.snapshot.terminal,
+        Some(TerminalResult::Failed { ref reason, .. }) if reason.as_str() == "storage_failed"
+    ));
+}

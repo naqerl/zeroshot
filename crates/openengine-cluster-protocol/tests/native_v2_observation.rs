@@ -246,6 +246,7 @@ fn durable_events_carry_run_and_stable_cursor() {
                     complete: false,
                 }),
                 delivery_receipt: None,
+                salvaged_ref: None,
             },
         },
     };

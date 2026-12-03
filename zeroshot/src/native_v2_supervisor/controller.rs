@@ -191,6 +191,7 @@ impl NativeV2Supervisor {
             if let Some(terminal) = snapshot.terminal {
                 return Ok(terminal);
             }
+            self.record_salvage().await;
             self.cleanup_runtime(RunRuntimeExit::ForceStopped).await?;
             let mut events = logs.clone();
             events.extend(super::logging::terminal_failure_events(
@@ -214,6 +215,7 @@ impl NativeV2Supervisor {
     ) -> Result<TerminalResult, NativeV2SupervisorError> {
         let logs = self.stop_runtime_tasks(tasks).await?;
         let result = async {
+            self.record_salvage().await;
             self.cleanup_runtime(RunRuntimeExit::RuntimeLost).await?;
             self.append_runtime_failure("runtime_lost", logs.clone())
                 .await
@@ -232,6 +234,7 @@ impl NativeV2Supervisor {
             .await;
         let logs = self.stop_runtime_tasks(tasks).await?;
         let result = async {
+            self.record_salvage().await;
             self.cleanup_runtime(RunRuntimeExit::Failed).await?;
             self.append_runtime_failure("runtime_failed", logs.clone())
                 .await

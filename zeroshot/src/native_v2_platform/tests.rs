@@ -248,6 +248,7 @@ struct FakeCleanup {
     ledger: Arc<FakeRunLedger>,
     exits: StdMutex<Vec<RunRuntimeExit>>,
     terminal_seen: StdMutex<Vec<bool>>,
+    salvage: StdMutex<Option<String>>,
     failures_remaining: AtomicUsize,
 }
 
@@ -257,12 +258,17 @@ impl FakeCleanup {
             ledger,
             exits: StdMutex::new(Vec::new()),
             terminal_seen: StdMutex::new(Vec::new()),
+            salvage: StdMutex::new(None),
             failures_remaining: AtomicUsize::new(0),
         }
     }
 
     fn fail_next(&self) {
         self.failures_remaining.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn salvage_with(&self, reference: &str) {
+        *self.salvage.lock().unwrap_or_else(PoisonError::into_inner) = Some(reference.to_owned());
     }
 
     fn exits(&self) -> Vec<RunRuntimeExit> {
@@ -282,6 +288,14 @@ impl FakeCleanup {
 
 #[async_trait]
 impl CapsuleCleanup for FakeCleanup {
+    async fn salvage(&self) -> Result<Option<String>, String> {
+        Ok(self
+            .salvage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone())
+    }
+
     async fn destroy_or_confirm_absent(
         &self,
         exit: RunRuntimeExit,

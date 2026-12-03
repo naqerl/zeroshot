@@ -426,6 +426,7 @@ impl FailReason {
             "unhandled"
                 | "runtime_failed"
                 | "runtime_lost"
+                | "storage_failed"
                 | "environment_setup_failed"
                 | "environment_startup_failed"
                 | "environment_preparation_timeout"
@@ -472,7 +473,7 @@ impl JsonSchema for FailReason {
             "minLength": 1,
             "maxLength": 128,
             "pattern": concat!(
-                "^(?!(?:unhandled|runtime_failed|runtime_lost|environment_setup_failed|",
+                "^(?!(?:unhandled|runtime_failed|runtime_lost|storage_failed|environment_setup_failed|",
                 "environment_startup_failed|environment_preparation_timeout|context_checkout_unavailable)$)[A-Za-z_][A-Za-z0-9_.-]*$"
             )
         })

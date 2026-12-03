@@ -261,6 +261,11 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   for a node start record, including input and bookkeeping. Local submissions apply the same
   admitted-definition check before creating run storage or a controller. Oversized node starts
   fail as `runtime_failed` with public byte counts, never as runtime loss or a new terminal reason.
+- Ledger storage failures are `storage_failed`, separate from provider/verifier causes, and carry
+  only mount-point, byte, bounded-occupant and next-run-size evidence; a permissions/open error is
+  never exhaustion. Before a failed runtime is cleaned, a worker commit is retained on
+  `refs/zeroshot/runs/<run-id>` and published as `salvagedRef`; the PR branch stays delivery-owned.
+  One run-scoped Cargo home/target lives under run scratch and is shared by every node.
 - `native_v2_admission::profile_expansion::expand_profile_imports` is the canonical typed linker
   over a caller-owned immutable authorized catalog lookup, shared with the local store. Hosts own
   snapshot selection, same-scope name resolution, authentication, credential selection and full

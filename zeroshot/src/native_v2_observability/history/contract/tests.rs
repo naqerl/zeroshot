@@ -112,6 +112,12 @@ async fn definition_validation_covers_versions_identity_cursors_and_runtime_fail
     });
     failed.runtime_failure.as_mut().assert_value().reason = "runtime_lost".into();
     assert!(validate_run_definition(&failed, &valid.run_id).is_ok());
+    failed.terminal = Some(TerminalResult::Failed {
+        context: None,
+        reason: "storage_failed".parse().assert_value(),
+    });
+    failed.runtime_failure.as_mut().assert_value().reason = "storage_failed".into();
+    assert!(validate_run_definition(&failed, &valid.run_id).is_ok());
     failed.runtime_failure.as_mut().assert_value().reason = "other".into();
     assert!(validate_run_definition(&failed, &valid.run_id).is_err());
     failed.runtime_failure = Some(RuntimeFailure {

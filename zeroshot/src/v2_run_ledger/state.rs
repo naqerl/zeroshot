@@ -279,6 +279,10 @@ fn apply_event_kind(
             Ok(())
         }
         RunEvent::ForceStopRequested => apply_force_stop(snapshot),
+        RunEvent::WorkspaceSalvaged { reference } => {
+            snapshot.salvaged_ref = Some(reference.clone());
+            Ok(())
+        }
         RunEvent::Terminal { result } => apply_terminal(snapshot, result),
     }
 }
