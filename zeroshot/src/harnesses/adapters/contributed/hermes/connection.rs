@@ -117,7 +117,11 @@ impl<'a> HermesConnection<'a> {
                 &message,
                 dialect,
                 Some(self.workspace),
-            )?;
+            )?
+            .with_evidence(crate::native_v2_runner::TurnEvidence {
+                final_message_bytes: message.len(),
+                ..crate::native_v2_runner::TurnEvidence::default()
+            });
             feedback
                 .report_correction(self.control, &answer, response.corrections_exhausted())
                 .await?;

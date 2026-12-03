@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fmt, path::Path};
 
 use openengine_cluster_protocol::{
-    EnumLabel, FieldName, NodeInstructions, NonEmptyEnumSet, PayloadType, WorkerOutcome,
+    EnumLabel, FieldName, NodeInstructions, NonEmptyEnumSet, PayloadType, TokenCount, WorkerOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -141,9 +141,10 @@ impl NodeResponseContract {
     }
 
     /// A valid verifier outcome carrying a `truncated` signal, used when the provider stopped at
-    /// its output limit. The graph routes that signal to its own failure reason, so truncation is
-    /// never mistaken for an unreadable verdict or a genuine rejection.
-    pub(crate) fn truncated_outcome(&self, message: &str) -> Option<WorkerOutcome> {
+    /// its output limit. The signal label names the actual outcome, so the graph's failure reason
+    /// and the run receipt agree. The graph routes that signal to its own failure reason, so
+    /// truncation is never mistaken for an unreadable verdict or a genuine rejection.
+    pub(crate) fn truncated_outcome(&self, message: &str, reason: &str) -> Option<WorkerOutcome> {
         let Self::Verifier {
             output,
             signals,
@@ -161,7 +162,7 @@ impl NodeResponseContract {
         let mut actual = BTreeMap::new();
         for (name, labels) in signals {
             let label = if name.as_str() == review::TRUNCATED_FIELD {
-                "true"
+                reason
             } else if name.as_str() == review::VERDICT_FIELD
                 && labels
                     .values()
@@ -206,15 +207,10 @@ impl NodeResponseContract {
         })
     }
 
-    /// The effective output budget for a verifier carrying a bounded review verdict: the
-    /// configured provider limit, or the schema-derived bound when none is declared.
+    /// The effective output budget for a node: exactly the limit the caller declared. Reviewers are
+    /// ordinary nodes here; the runtime neither invents a review budget nor refuses a declared one.
     pub(crate) fn effective_max_output_tokens(&self, declared: Option<u32>) -> Option<u32> {
-        match self {
-            Self::Verifier { diagnostic, .. } if review::payload_has_findings(diagnostic) => {
-                Some(review::output_token_budget(declared))
-            }
-            Self::Worker { .. } | Self::Verifier { .. } => declared,
-        }
+        declared
     }
 
     #[cfg(test)]
@@ -359,7 +355,7 @@ impl NodeResponseContract {
         !output.is_null()
             && review::payload_has_findings(expected)
             && signals.iter().any(|(name, label)| {
-                name.as_str() == review::TRUNCATED_FIELD && label.as_str() == "true"
+                name.as_str() == review::TRUNCATED_FIELD && review::is_unreadable(label.as_str())
             })
             && diagnostic
                 .get("message")
@@ -473,15 +469,84 @@ fn bounded_response_excerpt(response: &str) -> String {
     excerpt
 }
 
+/// How a lane's final message ended, independent of whether it parses as the expected response.
+/// The lane reports it directly so an empty or length-stopped turn is a named attempt outcome
+/// instead of a generic malformed reply; a lane with no native stop signal reports `Complete` and
+/// leaves the reply's own shape to decide.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum TurnOutcome {
+    #[default]
+    Complete,
+    Empty,
+    Length,
+}
+
+impl TurnOutcome {
+    /// Reads the lane's own stop reason for an output-limit cut. Lanes spell it differently:
+    /// OpenAI-compatible streams (Pi, Codex, Copilot, Hermes, OpenCode) report `length`, while
+    /// Claude Code reports `max_tokens`. Both are the same outcome, so a receipt or terminal reason
+    /// never depends on which lane ran the review; matching is case-insensitive.
+    pub(crate) fn from_stop_reason(stop: Option<&str>) -> Self {
+        stop.filter(|stop| {
+            LENGTH_STOP_REASONS
+                .iter()
+                .any(|candidate| stop.trim().eq_ignore_ascii_case(candidate))
+        })
+        .map_or(Self::Complete, |_| Self::Length)
+    }
+}
+
+/// Native spellings of an output-limit stop, one per provider family.
+pub(crate) const LENGTH_STOP_REASONS: [&str; 2] = ["length", "max_tokens"];
+
+/// What the provider reported about one turn, attached to a review attempt record. Every field is
+/// optional because a lane may have no native value for it; unknown evidence stays absent instead
+/// of being estimated.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TurnEvidence {
+    pub(crate) outcome: TurnOutcome,
+    pub(crate) stop_reason: Option<String>,
+    pub(crate) output_tokens: Option<TokenCount>,
+    /// The provider's reasoning share of its output, kept separately from the neutral output
+    /// counter so a review receipt can show why a turn spent its limit before emitting a verdict.
+    pub(crate) reasoning_tokens: Option<TokenCount>,
+    pub(crate) final_message_bytes: usize,
+    pub(crate) envelope_fault: Option<EnvelopeFault>,
+}
+
 pub(crate) enum AgentResponse {
     Complete(WorkerOutcome),
     Correction {
         prompt: String,
         diagnostic: NodeResponseError,
+        evidence: TurnEvidence,
     },
 }
 
 impl AgentResponse {
+    /// Adds the lane's native turn evidence to a correction. The prompt and diagnostic already
+    /// carry the mechanical fault; this is the provider's own account of the turn. A lane that
+    /// reports no final-message size keeps the size measured from the judged reply.
+    pub(crate) fn with_evidence(mut self, turn: TurnEvidence) -> Self {
+        if let Self::Correction { evidence, .. } = &mut self {
+            if turn.outcome != TurnOutcome::Complete {
+                evidence.outcome = turn.outcome;
+            } else if evidence.outcome == TurnOutcome::Complete
+                && TurnOutcome::from_stop_reason(turn.stop_reason.as_deref()) == TurnOutcome::Length
+            {
+                // A lane that only forwards the native stop reason still names an output-limit cut.
+                evidence.outcome = TurnOutcome::Length;
+            }
+            evidence.stop_reason = turn.stop_reason;
+            evidence.output_tokens = turn.output_tokens;
+            evidence.reasoning_tokens = turn.reasoning_tokens;
+            if turn.final_message_bytes > 0 {
+                evidence.final_message_bytes = turn.final_message_bytes;
+            }
+        }
+        self
+    }
+
     pub(crate) fn correction_error(&self) -> Option<NodeRunnerError> {
         match self {
             Self::Correction { diagnostic, .. } => Some(NodeRunnerError::DriverDetail(format!(
@@ -497,7 +562,7 @@ struct ReviewState {
     contract: NodeResponseContract,
     head_revision: Option<String>,
     reduced_input: String,
-    corrections: Vec<String>,
+    records: Vec<review::AttemptRecord>,
 }
 
 pub(crate) struct AgentResponseState {
@@ -519,7 +584,7 @@ impl AgentResponseState {
                     contract: invocation.response.clone(),
                     head_revision: review::head_revision(&invocation.node.input),
                     reduced_input: review::reduced_input_json(&invocation.node.input),
-                    corrections: Vec::new(),
+                    records: Vec::new(),
                 }),
         }
     }
@@ -538,7 +603,7 @@ impl AgentResponseState {
                 contract,
                 head_revision,
                 reduced_input: review::reduced_input_json(input),
-                corrections: Vec::new(),
+                records: Vec::new(),
             }),
         }
     }
@@ -563,17 +628,24 @@ impl AgentResponseState {
     ) -> Result<Option<WorkerOutcome>, NodeRunnerError> {
         match response {
             AgentResponse::Complete(outcome) => Ok(Some(outcome)),
-            AgentResponse::Correction { diagnostic, .. } if self.corrections_exhausted() => {
-                if let Some(review) = &self.review {
-                    let (reason, detail) = review_rejection(&diagnostic);
-                    let mut details = review.corrections.clone();
-                    details.push(detail);
-                    if reason == review::TRUNCATION_REASON {
+            AgentResponse::Correction {
+                diagnostic,
+                evidence,
+                ..
+            } if self.corrections_exhausted() => {
+                if let Some(review) = &mut self.review {
+                    let (reason, detail) = review_rejection(&diagnostic, &evidence);
+                    review.records.push(review::AttemptRecord::new(
+                        1 + MAX_OUTPUT_CORRECTIONS,
+                        reason,
+                        &evidence,
+                        detail,
+                    ));
+                    if review::is_unreadable(reason) {
                         let receipt = review::truncation_receipt(
                             &json!({review::HEAD_REVISION_FIELD: review.head_revision}),
                             reason,
-                            1 + MAX_OUTPUT_CORRECTIONS,
-                            &details,
+                            &review.records,
                         );
                         control
                             .emit(LiveOutput::new(
@@ -581,11 +653,15 @@ impl AgentResponseState {
                                 format!("review_receipt {receipt}"),
                             )?)
                             .await?;
-                        if let Some(outcome) = review.contract.truncated_outcome(&format!(
-                            "{reason}: the review verdict stayed unreadable after {} named attempts; \
-                             the delivered head is kept for a follow-up",
-                            1 + MAX_OUTPUT_CORRECTIONS
-                        )) {
+                        if let Some(outcome) = review.contract.truncated_outcome(
+                            &format!(
+                                "{}{reason}: the review verdict stayed unreadable after {} named \
+                                 attempts; the delivered head is kept for a follow-up",
+                                review::TRUNCATION_OUTCOME_PREFIX,
+                                1 + MAX_OUTPUT_CORRECTIONS
+                            ),
+                            reason,
+                        ) {
                             return Ok(Some(outcome));
                         }
                     }
@@ -601,28 +677,38 @@ impl AgentResponseState {
                     .await?;
                 Ok(Some(WorkerOutcome::malformed()))
             }
-            AgentResponse::Correction { prompt, diagnostic } => {
+            AgentResponse::Correction {
+                prompt,
+                diagnostic,
+                evidence,
+            } => {
                 self.corrections += 1;
                 if let Some(review) = &mut self.review {
-                    let attempt = review::attempt_after(self.corrections);
-                    let (reason, detail) = review_rejection(&diagnostic);
-                    review.corrections.push(detail);
+                    let (reason, detail) = review_rejection(&diagnostic, &evidence);
+                    let attempt = self.corrections;
+                    let ladder = review::attempt_after(attempt, reason);
+                    review.records.push(review::AttemptRecord::new(
+                        attempt, reason, &evidence, detail,
+                    ));
                     control
                         .emit(LiveOutput::new(
                             LiveOutputStream::System,
-                            review_attempt_notice(provider, self.corrections, attempt, reason),
+                            review_attempt_notice(provider, attempt, ladder, reason),
                         )?)
                         .await?;
-                    self.prompt = match attempt {
-                        review::ReviewAttempt::VerdictOnly => {
-                            review::verdict_only_prompt(&review.contract, &diagnostic, attempt)
-                        }
-                        review::ReviewAttempt::FullInput | review::ReviewAttempt::ReducedInput => {
+                    self.prompt = match ladder {
+                        review::ReviewAttempt::VerdictOnly => review::verdict_only_prompt(
+                            &review.contract,
+                            &diagnostic,
+                            ladder,
+                            reason,
+                        ),
+                        review::ReviewAttempt::ReducedInput => {
                             format!(
                                 "Review attempt ({}) with reduced input: answer only with the bounded \
                              verdict object. Never quote a diff, log, or file body.\nInput \
                              summary:\n{}\n{prompt}",
-                                attempt.label(),
+                                ladder.label(),
                                 review.reduced_input
                             )
                         }
@@ -638,24 +724,44 @@ impl AgentResponseState {
 
 fn review_attempt_notice(
     provider: &str,
-    corrections: usize,
-    attempt: review::ReviewAttempt,
+    attempt: usize,
+    ladder: review::ReviewAttempt,
     reason: &str,
 ) -> String {
     format!(
-        "{provider} review attempt {} of {} ({}) after {reason}",
-        corrections + 1,
+        "{provider} review attempt {attempt} of {} ({}) after {reason}",
         1 + MAX_OUTPUT_CORRECTIONS,
-        attempt.label()
+        ladder.label()
     )
 }
 
-/// One rejection detail shared by the correction prompt and the exhausted-run receipt.
-fn review_rejection(diagnostic: &NodeResponseError) -> (&'static str, String) {
-    let reason = if diagnostic.is_truncated() {
-        review::TRUNCATION_REASON
-    } else {
-        review::failure_reason(diagnostic.diagnostic())
+/// One rejection detail shared by the correction prompt and the exhausted-run receipt. The named
+/// outcome keys on the provider's own stop reason first, because a reply cut at the output limit
+/// is a length outcome even when its partial text as delivered is also empty or unclosed. Each
+/// lane's spelling of that stop (`length` or `max_tokens`) is normalized by `TurnOutcome`.
+fn review_rejection(
+    diagnostic: &NodeResponseError,
+    evidence: &TurnEvidence,
+) -> (&'static str, String) {
+    let reason = match evidence.outcome {
+        TurnOutcome::Length => review::LENGTH_REASON,
+        TurnOutcome::Empty => review::EMPTY_REASON,
+        TurnOutcome::Complete => {
+            if TurnOutcome::from_stop_reason(evidence.stop_reason.as_deref()) == TurnOutcome::Length
+            {
+                review::LENGTH_REASON
+            } else if evidence.envelope_fault == Some(EnvelopeFault::Empty)
+                || diagnostic
+                    .rejected()
+                    .is_some_and(|rejected| rejected.trim().is_empty())
+            {
+                review::EMPTY_REASON
+            } else if diagnostic.is_truncated() {
+                review::UNFINISHED_REASON
+            } else {
+                review::failure_reason(diagnostic.diagnostic())
+            }
+        }
     };
     (reason, review::correction_detail(reason, diagnostic))
 }
@@ -766,6 +872,11 @@ fn resolve_agent_response_rendering(
             AgentResponse::Correction {
                 prompt,
                 diagnostic: error,
+                evidence: TurnEvidence {
+                    final_message_bytes: response.len(),
+                    envelope_fault: fault,
+                    ..TurnEvidence::default()
+                },
             }
         }
     })
@@ -1160,10 +1271,7 @@ fn review_guidance(response: &NodeResponseContract, declared: Option<u32>) -> St
         NodeResponseContract::Verifier { diagnostic, .. }
             if review::payload_has_findings(diagnostic) =>
         {
-            let budget = response
-                .effective_max_output_tokens(declared)
-                .unwrap_or(review::REVIEW_OUTPUT_TOKEN_BUDGET);
-            review::guidance(diagnostic, budget)
+            review::guidance(diagnostic, declared)
         }
         NodeResponseContract::Worker { .. } | NodeResponseContract::Verifier { .. } => {
             String::new()

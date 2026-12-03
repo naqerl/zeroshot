@@ -67,6 +67,9 @@ pub(super) struct ClaudeTranscript {
     active_stream_message: Option<String>,
     malformed_records: usize,
     oversized_records: usize,
+    /// Anthropic's own stop reason for the last assistant message, kept so a reply cut at the
+    /// output limit is reported as a length outcome instead of a shape fault.
+    last_stop_reason: Option<String>,
     permission_denials: PermissionDenials,
     pending: ProviderText,
     tools: ToolActivity,
@@ -110,6 +113,7 @@ impl ClaudeTranscript {
             active_stream_message: None,
             malformed_records: 0,
             oversized_records: 0,
+            last_stop_reason: None,
             permission_denials: PermissionDenials::default(),
             pending: ProviderText::new(&redactions),
             tools: ToolActivity::default(),
@@ -249,9 +253,20 @@ impl ClaudeTranscript {
                 serde_json::to_string(&structured).map_err(|_| NodeRunnerError::Driver)?
             }
         };
+        let evidence = crate::native_v2_runner::TurnEvidence {
+            // Claude Code says `max_tokens` where other lanes say `length`.
+            outcome: crate::native_v2_runner::TurnOutcome::from_stop_reason(
+                self.last_stop_reason.as_deref(),
+            ),
+            stop_reason: self.last_stop_reason.clone(),
+            output_tokens: self.token_usage().map(|usage| usage.output_tokens),
+            final_message_bytes: message.len(),
+            ..crate::native_v2_runner::TurnEvidence::default()
+        };
         Ok(ClaudeAttempt::Complete(ClaudeResult {
             session_id: self.session_id,
             message,
+            evidence,
         }))
     }
 
@@ -549,6 +564,9 @@ impl ClaudeTranscript {
         };
         if event.get("error").and_then(Value::as_str) == Some("authentication_failed") {
             self.authentication_rejected = true;
+        }
+        if let Some(stop_reason) = message.get("stop_reason").and_then(Value::as_str) {
+            self.last_stop_reason = Some(stop_reason.to_owned());
         }
         self.record_assistant_usage(event, message);
         let visible_text_emitted = self.visible_text_emitted;

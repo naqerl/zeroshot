@@ -616,12 +616,20 @@ async fn resolve_codex_output(
         }
         return Ok(CodexTurnAdvance::ProviderFailure(failure.to_owned()));
     }
+    let final_message = output.final_message()?;
+    let evidence = crate::native_v2_runner::TurnEvidence {
+        output_tokens: output.token_usage().map(|usage| usage.output_tokens),
+        reasoning_tokens: output.reasoning_tokens(),
+        final_message_bytes: final_message.len(),
+        ..crate::native_v2_runner::TurnEvidence::default()
+    };
     let response = resolve_agent_response_with_dialect(
         &turn.invocation.response,
-        output.final_message()?,
+        final_message,
         ProviderSchemaDialect::OpenAiStrict,
         Some(turn.execution.workspace()),
-    )?;
+    )?
+    .with_evidence(evidence);
     state
         .retry
         .report_correction(

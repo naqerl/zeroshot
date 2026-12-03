@@ -975,7 +975,14 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   Postmortem source outcomes use canonical durable history, including restored checkpoint
   prerequisites. Typed provider diagnostics use the session's current redactions after credential
   refresh, before leaving the adapter.
-  Structured output receives at most two correction turns before `malformed`.
+  Structured output receives at most two correction turns before `malformed`. A reviewer turn that
+  ends without a readable verdict keeps its named outcome (`review_output_length`,
+  `review_output_empty`, `review_output_unfinished`), keyed on the lane's own output-limit stop
+  however it spells it (`length` or `max_tokens`), and its per-attempt evidence, is re-asked
+  for the verdict only inside the existing correction budget, and is published as a truncated
+  verdict before the run fails; merge delivery
+  never merges a truncated verdict. The runtime passes a caller-declared output limit through
+  unchanged and charges review turns no budget of its own.
   A Codex `turn.completed` with a final agent message preserves its answer and usage across later
   process failures. Its remaining output and process wait share a 250 ms grace, followed by bounded
   release and confirmed process-tree cleanup. Teardown failures are logged once without replacing

@@ -125,8 +125,9 @@ pub(super) fn software_input_type(
     if delivery_mode(delivery).is_some() {
         fields.push((ISSUE_NUMBER_FIELD, PayloadType::String, false));
     }
-    // Review provenance supplied by `--task-from` or a host. Plain tasks omit it and reviewers
-    // report the head they can verify from their workspace.
+    // Review provenance supplied by `--task-from` or a host. Plain tasks omit it: the reviewer then
+    // reports the head it can verify from its own workspace, and the receipt says so instead of
+    // inventing a revision.
     fields.push(("reviewScope", static_value(review_scope_schema())?, false));
     record_type(fields)
 }
@@ -165,7 +166,8 @@ pub(super) fn review_input_type() -> Result<PayloadType, BuiltinTemplateError> {
         (TASK_FIELD, PayloadType::String, true),
         (DELIVERY_FEEDBACK_FIELD, PayloadType::String, true),
         // Host-owned provenance, so a truncation receipt can name the reviewed head instead of
-        // trusting a free-text feedback string.
+        // trusting a free-text feedback string. Absent for a plain task, where the receipt reports
+        // the head as unavailable rather than guessing one.
         ("reviewScope", static_value(review_scope_schema())?, false),
     ])
 }
