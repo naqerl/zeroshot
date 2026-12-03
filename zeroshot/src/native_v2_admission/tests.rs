@@ -635,7 +635,7 @@ async fn rejects_invalid_caller_declared_model_limits_at_admission() {
 }
 
 #[tokio::test]
-async fn bounded_review_nodes_require_a_configured_output_budget_that_fits_the_verdict() {
+async fn a_reviewer_keeps_any_declared_output_ceiling() {
     fn review_verifier() -> Value {
         json!({
             "kind":"verifier", "name":"reviewer", "worker":"builtin.agent.reviewer@1",
@@ -667,7 +667,6 @@ async fn bounded_review_nodes_require_a_configured_output_budget_that_fits_the_v
         binding
     }
 
-    let required = crate::native_v2_runner::review_required_output_tokens();
     let nodes = |max_tokens| {
         BTreeMap::from([
             (named("work"), binding("claude-sonnet-5", None)),
@@ -682,25 +681,26 @@ async fn bounded_review_nodes_require_a_configured_output_budget_that_fits_the_v
         ])
     };
 
-    let error = NativeV2Admission
-        .admit(submission(graph(), nodes(required - 1)))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            &error,
-            NativeV2AdmissionError::InvalidRuntimeBinding { node, detail }
-                if node == &named("reviewer")
-                    && detail.contains("bounded review")
-                    && detail.contains(&required.to_string())
-        ),
-        "{error:?}"
-    );
-
-    NativeV2Admission
-        .admit(submission(graph(), nodes(required)))
-        .await
-        .assert_value();
+    // Admission never refuses a caller-declared output ceiling, however small: the reviewer
+    // reports the outcome it actually got, and the graph decides what that outcome means.
+    for declared in [1, 64, 4_864, 32_000] {
+        let admitted = NativeV2Admission
+            .admit(submission(graph(), nodes(declared)))
+            .await
+            .assert_value();
+        let NodeRuntimeBinding::Agent {
+            max_tokens: Some(max_tokens),
+            ..
+        } = admitted
+            .runtime
+            .nodes()
+            .get(&named("reviewer"))
+            .expect("the reviewer keeps its binding")
+        else {
+            panic!("the reviewer keeps its declared agent limit")
+        };
+        assert_eq!(*max_tokens, declared);
+    }
 }
 
 #[path = "tests/comments.rs"]

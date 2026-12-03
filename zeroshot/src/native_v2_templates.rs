@@ -63,6 +63,15 @@ const DIAGNOSTIC_MESSAGE_FIELD: &str = "message";
 const VERDICT_FIELD: &str = "verdict";
 const ACCEPTED_LABEL: &str = "accepted";
 const REJECTED_LABEL: &str = "rejected";
+const TRUNCATED_FIELD: &str = "truncated";
+/// The named review outcomes that keep the reviewed head. Each is both a `truncated` signal label
+/// and the graph's failure reason, so a finished run names the same outcome as its review receipt
+/// instead of the old generic `review_output_truncated`.
+const TRUNCATED_LABELS: [&str; 3] = [
+    "review_output_length",
+    "review_output_empty",
+    "review_output_unfinished",
+];
 const DELIVERY_NODE: &str = "deliver";
 const SOFTWARE_REVIEW_GUIDANCE: &str = "Use reviewContext as setup hints, not proof. Run relevant available checks with reasonable \
      effort; report results and gaps. Reject only a material defect caused or exposed by the change, \
@@ -406,15 +415,12 @@ fn finish_change(
     delivery: TemplateDelivery,
 ) -> Result<GraphNode, BuiltinTemplateError> {
     match delivery {
-        TemplateDelivery::None => choice(
+        TemplateDelivery::None => Ok(choice(
             "review_truncated",
             state,
-            vec![ChoiceBranch {
-                when: truncation_failure_guard()?,
-                node: fail("review_output_truncated", "review_output_truncated")?,
-            }],
+            truncation_outcome_branches()?,
             Some(succeed_null("done")?),
-        ),
+        )?),
         TemplateDelivery::Push => delivery_then_finish(state, DeliveryMode::Push, "push_delivery"),
         TemplateDelivery::PullRequest => {
             delivery_then_finish(state, DeliveryMode::PullRequestV2, "pull_request_delivery")
@@ -468,12 +474,33 @@ fn finish_after_delivery(
     choice(
         "review_truncated",
         state,
-        vec![ChoiceBranch {
-            when: truncation_failure_guard()?,
-            node: fail("review_output_truncated", "review_output_truncated")?,
-        }],
+        truncation_outcome_branches()?,
         Some(delivery_success("done", mode)?),
     )
+}
+
+/// One failure branch per named unreadable outcome, so the terminal reason is the reviewer's own
+/// outcome instead of a generic truncation label. Reviewers cannot share a node, so one branch owner
+/// name is enough: the outcome a reviewer reported decides which of the three ends the run.
+fn truncation_outcome_branches() -> Result<Vec<ChoiceBranch>, BuiltinTemplateError> {
+    let mut branches = Vec::new();
+    for reason in TRUNCATED_LABELS {
+        branches.push(ChoiceBranch {
+            when: Guard::All {
+                guards: non_empty(vec![
+                    truncation_failure_guard()?,
+                    Guard::Any {
+                        guards: non_empty(vec![
+                            signal_guard("acceptance", TRUNCATED_FIELD, &[reason])?,
+                            signal_guard("code", TRUNCATED_FIELD, &[reason])?,
+                        ])?,
+                    },
+                ])?,
+            },
+            node: fail(reason, reason)?,
+        });
+    }
+    Ok(branches)
 }
 
 fn delivery_repair_labels(mode: DeliveryMode) -> Vec<&'static str> {
@@ -575,10 +602,15 @@ fn delivery_success(name: &str, mode: DeliveryMode) -> Result<GraphNode, Builtin
 fn any_truncated_reviews_guard() -> Result<Guard, BuiltinTemplateError> {
     Ok(Guard::Any {
         guards: non_empty(vec![
-            signal_guard("acceptance", "truncated", &["true"])?,
-            signal_guard("code", "truncated", &["true"])?,
+            truncated_signal_guard("acceptance")?,
+            truncated_signal_guard("code")?,
         ])?,
     })
+}
+
+/// Any named unreadable outcome from one reviewer, whatever its reason.
+fn truncated_signal_guard(node: &str) -> Result<Guard, BuiltinTemplateError> {
+    signal_guard(node, TRUNCATED_FIELD, &TRUNCATED_LABELS)
 }
 
 /// A truncated review may still publish the reviewed head, but only outside merge delivery and
@@ -598,11 +630,13 @@ fn truncation_failure_guard() -> Result<Guard, BuiltinTemplateError> {
 
 fn truncation_delivery_guard(delivery: TemplateDelivery) -> Result<Guard, BuiltinTemplateError> {
     if delivery == TemplateDelivery::Merge {
-        // Merge delivery never publishes an unreadable verdict. This branch is unreachable.
+        // Merge delivery never publishes an unreadable verdict. This branch is unreachable: one
+        // signal cannot carry two different labels. The merge failure reason is the named outcome
+        // `finish_after_delivery` derives, so no delivery-specific reason is invented here.
         return Ok(Guard::All {
             guards: non_empty(vec![
-                signal_guard("acceptance", "truncated", &["true"])?,
-                signal_guard("acceptance", "truncated", &["false"])?,
+                signal_guard("acceptance", TRUNCATED_FIELD, &[TRUNCATED_LABELS[0]])?,
+                signal_guard("acceptance", TRUNCATED_FIELD, &["false"])?,
             ])?,
         });
     }
@@ -625,7 +659,7 @@ fn nontruncated_rejection_guard() -> Result<Guard, BuiltinTemplateError> {
                 guards: non_empty(vec![
                     signal_guard("acceptance", VERDICT_FIELD, &[REJECTED_LABEL])?,
                     Guard::Not {
-                        guard: Box::new(signal_guard("acceptance", "truncated", &["true"])?),
+                        guard: Box::new(truncated_signal_guard("acceptance")?),
                     },
                 ])?,
             },
@@ -633,7 +667,7 @@ fn nontruncated_rejection_guard() -> Result<Guard, BuiltinTemplateError> {
                 guards: non_empty(vec![
                     signal_guard("code", VERDICT_FIELD, &[REJECTED_LABEL])?,
                     Guard::Not {
-                        guard: Box::new(signal_guard("code", "truncated", &["true"])?),
+                        guard: Box::new(truncated_signal_guard("code")?),
                     },
                 ])?,
             },
@@ -657,7 +691,7 @@ fn untruncated_accepted_guard(node: &str) -> Result<Guard, BuiltinTemplateError>
         guards: non_empty(vec![
             signal_guard(node, VERDICT_FIELD, &[ACCEPTED_LABEL])?,
             Guard::Not {
-                guard: Box::new(signal_guard(node, "truncated", &["true"])?),
+                guard: Box::new(truncated_signal_guard(node)?),
             },
         ])?,
     })
@@ -751,9 +785,11 @@ fn review_promoted_paths(
 }
 
 fn review_signals() -> Result<BTreeMap<FieldName, NonEmptyEnumSet>, BuiltinTemplateError> {
+    let mut truncated = vec!["false"];
+    truncated.extend(TRUNCATED_LABELS);
     Ok(BTreeMap::from([
         (field_name(VERDICT_FIELD)?, verdict_labels()?),
-        (field_name("truncated")?, enum_labels(&["false", "true"])?),
+        (field_name(TRUNCATED_FIELD)?, enum_labels(&truncated)?),
     ]))
 }
 

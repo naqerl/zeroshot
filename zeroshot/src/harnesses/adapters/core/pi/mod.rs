@@ -550,7 +550,8 @@ async fn resolve_pi_response(
         &result.message,
         state.dialect,
         Some(turn.execution.workspace()),
-    )?;
+    )?
+    .with_evidence(result.evidence);
     state
         .retry
         .report_correction(

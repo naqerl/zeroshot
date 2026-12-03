@@ -191,7 +191,8 @@ impl OpenCodeAdapter {
                 &result.message,
                 turn.dialect,
                 Some(&turn.files.workspace),
-            )?;
+            )?
+            .with_evidence(result.evidence);
             feedback
                 .report_correction(turn.control, &answer, response.corrections_exhausted())
                 .await?;

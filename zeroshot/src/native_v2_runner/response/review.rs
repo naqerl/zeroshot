@@ -2,13 +2,19 @@
 //!
 //! A review verdict is provider output like any other, but its natural shape is unbounded: finding
 //! lists, quoted diffs, and per-file notes all fit in one object. The runner keeps the shape small
-//! enough to fit a bounded output budget and rejects an oversized verdict with a mechanical
-//! correction that names the offending field instead of restating the whole object.
+//! and names every way a turn can end without a readable verdict (`review_output_length`,
+//! `review_output_empty`, `review_output_unfinished`), keeping the reviewed head instead of
+//! discarding it and rejecting an oversized verdict with a mechanical correction that names the
+//! offending field instead of restating the whole object. The runtime never charges a review turn a
+//! budget of its own: a caller-declared output limit is passed through unchanged.
 
-use openengine_cluster_protocol::PayloadType;
+use openengine_cluster_protocol::{PayloadType, TokenCount};
+use serde::Serialize;
 use serde_json::{Value, json};
 
-/// Maximum number of findings one verdict may carry.
+/// Delivery policy limit, not a fit guarantee: a verdict with more findings is rejected as a
+/// shape fault, and the reviewer must re-ask with the most material ones. It bounds one reply, and
+/// it never caps a caller-declared output limit.
 pub(crate) const MAX_REVIEW_FINDINGS: usize = 8;
 /// Maximum character count of one finding summary.
 pub(crate) const MAX_REVIEW_FINDING_SUMMARY_CHARS: usize = 400;
@@ -29,13 +35,20 @@ pub(crate) const CRITERION_ID_FIELD: &str = "id";
 pub(crate) const CRITERION_PASS_FIELD: &str = "pass";
 pub(crate) const CRITERION_REASON_FIELD: &str = "reason";
 pub(crate) const HEAD_REVISION_FIELD: &str = "headRevision";
-pub(crate) const TRUNCATION_REASON: &str = "review_output_truncated";
-/// Prefix of the runtime-synthesized truncation diagnostic, distinct from a provider reply.
+/// The provider stopped at its output limit before the verdict was complete.
+pub(crate) const LENGTH_REASON: &str = "review_output_length";
+/// The turn carried no final assistant message to read a verdict from.
+pub(crate) const EMPTY_REASON: &str = "review_output_empty";
+/// The reply ended mid-document instead of closing its JSON verdict.
+pub(crate) const UNFINISHED_REASON: &str = "review_output_unfinished";
+/// Prefix of the runtime-synthesized unreadable-verdict outcome, distinct from a provider reply.
 pub(crate) const TRUNCATION_OUTCOME_PREFIX: &str = "review_output_truncated: ";
 /// A verdict that broke the declared shape rather than the provider's output limit.
 pub(crate) const INVALID_REASON: &str = "review_output_invalid";
 
-/// Maximum number of acceptance criteria one verdict may report on.
+/// Delivery policy limit, not a fit guarantee: one reply may report at most this many acceptance
+/// criteria, and a larger set is a shape fault the reviewer narrows. It never caps a declared
+/// output limit.
 pub(crate) const MAX_REVIEW_CRITERIA: usize = 32;
 /// Maximum character count of one criterion identifier.
 pub(crate) const MAX_REVIEW_CRITERION_ID_CHARS: usize = 128;
@@ -50,60 +63,72 @@ const DIFF_FIELDS: [&str; 4] = ["diff", "patch", "unifiedDiff", "changeDiff"];
 /// Field names that a verdict must never use to carry raw material instead of a reason.
 const QUOTED_MATERIAL_FIELDS: [&str; 5] = ["diff", "patch", "logs", "log", "body"];
 
-/// Per-finding room for JSON keys, punctuation, and a short location. It is derived from the caps
-/// above rather than from a provider catalog, because model identifiers remain opaque.
-const FINDING_OUTPUT_CHARS: usize =
-    MAX_REVIEW_FINDING_SUMMARY_CHARS + MAX_REVIEW_LOCATION_CHARS + 96;
-const CRITERION_OUTPUT_CHARS: usize =
-    MAX_REVIEW_CRITERION_ID_CHARS + MAX_REVIEW_CRITERION_REASON_CHARS + 96;
-const REVIEW_OUTPUT_CHARS: usize =
-    if MAX_REVIEW_CRITERIA * CRITERION_OUTPUT_CHARS > MAX_REVIEW_FINDINGS * FINDING_OUTPUT_CHARS {
-        MAX_REVIEW_CRITERIA * CRITERION_OUTPUT_CHARS + MAX_REVIEW_MESSAGE_CHARS + 512
-    } else {
-        MAX_REVIEW_FINDINGS * FINDING_OUTPUT_CHARS + MAX_REVIEW_MESSAGE_CHARS + 512
-    };
-
-const fn round_up(value: usize, step: usize) -> usize {
-    value.div_ceil(step) * step
-}
-
-/// Token budget sized to the bounded verdict shape. It is deliberately independent of any model
-/// identifier; it is the fallback when a node declares no provider output limit.
-pub(crate) const REVIEW_OUTPUT_TOKEN_BUDGET: u32 =
-    round_up(REVIEW_OUTPUT_CHARS.div_ceil(4), 256) as u32;
-
-/// The minimum provider output budget a bounded review verdict needs.
-pub(crate) const fn required_output_tokens() -> u32 {
-    REVIEW_OUTPUT_TOKEN_BUDGET
-}
-
-/// The effective output budget for a review verdict: the node's configured provider limit when it
-/// has one, otherwise the schema-derived bound. Admission rejects a configured limit below
-/// [`required_output_tokens`].
-pub(crate) fn output_token_budget(declared: Option<u32>) -> u32 {
-    declared.unwrap_or(REVIEW_OUTPUT_TOKEN_BUDGET)
-}
-
-/// Classifies an exhausted review correction. Only an actually unfinished JSON document is a
-/// truncation; every other parse, envelope, or shape fault keeps the ordinary malformed outcome.
+/// Classifies an exhausted review correction that is not empty and did not stop at the provider's
+/// output limit. Only an unfinished JSON document is a truncation; every other parse, envelope, or
+/// shape fault keeps the ordinary malformed outcome.
 pub(crate) fn failure_reason(detail: &str) -> &'static str {
-    let truncation = [
+    let unfinished = [
         "EOF while parsing",
         "unexpected end of input",
         "ended before",
         "ran out of input",
     ];
-    if truncation.iter().any(|marker| detail.contains(marker)) {
-        TRUNCATION_REASON
+    if unfinished.iter().any(|marker| detail.contains(marker)) {
+        UNFINISHED_REASON
     } else {
         INVALID_REASON
     }
 }
 
-/// True when a declared payload contains a bounded verdict field anywhere in its structure.
+/// The named outcomes that keep the reviewed head instead of discarding the turn, in the order the
+/// graph mirrors them as `truncated` signal labels. Each keeps the head for a different, separately
+/// reported reason, and the terminal failure names the same reason as the run receipt.
+pub(crate) const UNREADABLE_REASONS: [&str; 3] = [LENGTH_REASON, EMPTY_REASON, UNFINISHED_REASON];
+
+/// True for the named outcomes that keep the reviewed head instead of discarding the turn.
+pub(crate) fn is_unreadable(reason: &str) -> bool {
+    UNREADABLE_REASONS.contains(&reason)
+}
+
+/// One attempt's provider evidence, retained in the run record so a lost verdict is always
+/// attributable to a named outcome rather than to one generic rejection.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AttemptRecord {
+    attempt: usize,
+    reason: &'static str,
+    stop_reason: Option<String>,
+    output_tokens: Option<TokenCount>,
+    reasoning_tokens: Option<TokenCount>,
+    final_message_bytes: usize,
+    detail: String,
+}
+
+impl AttemptRecord {
+    pub(crate) fn new(
+        attempt: usize,
+        reason: &'static str,
+        evidence: &super::TurnEvidence,
+        detail: String,
+    ) -> Self {
+        Self {
+            attempt,
+            reason,
+            stop_reason: evidence.stop_reason.clone(),
+            output_tokens: evidence.output_tokens,
+            reasoning_tokens: evidence.reasoning_tokens,
+            final_message_bytes: evidence.final_message_bytes,
+            detail,
+        }
+    }
+}
+
+/// True when a declared payload contains a verdict volume field anywhere in its structure.
 ///
-/// Either `findings` or the compact per-criterion `criteria` array marks a review verdict, so a
-/// graph can adopt the compact contract without keeping the older finding list.
+/// Either the compact `criteria` array or the older `findings` list carries a review's verdict
+/// entries, so both are volume-capped once the contract is known to be a bounded review. This is
+/// not the bounded-review test: specialist review graphs also publish `findings` as ordinary
+/// output, and detection uses `payload_has_criteria`.
 pub(crate) fn payload_has_findings(payload: &PayloadType) -> bool {
     match payload {
         PayloadType::Record { fields } => fields.iter().any(|(name, field)| {
@@ -400,22 +425,20 @@ pub(crate) fn schema_description() -> String {
     )
 }
 
-/// A prompt line stating the effective budget and shape, so the model does not try to fill the
-/// provider's whole output window with quoted diffs.
-pub(crate) fn guidance(diagnostic: &PayloadType, budget: u32) -> String {
-    let shrink = if budget < REVIEW_OUTPUT_TOKEN_BUDGET {
-        " The applied limit is below the shape budget; shorten the verdict to fit."
-    } else {
-        ""
-    };
+/// A prompt line stating the verdict shape, so the model does not try to fill the provider's
+/// declared output limit with quoted diffs. It never names or enforces a budget of its own: the
+/// only output limit is the one the caller declared on the node.
+pub(crate) fn guidance(diagnostic: &PayloadType, declared: Option<u32>) -> String {
+    let limit = declared.map_or_else(String::new, |budget| {
+        format!(" The provider output limit is {budget} tokens; shorten the verdict to fit it.")
+    });
     let shape = if payload_has_criteria(diagnostic) {
         " Report every acceptance criterion as {id, pass, reason} and nothing else."
     } else {
         " Return the verdict with the bounded message and findings only."
     };
     format!(
-        "Review output budget: at most {budget} tokens.{shrink} {}\n\
-         {shape} Never quote a diff, log, or file body.\n",
+        "Review verdict shape: {}.{limit}\n{shape} Never quote a diff, log, or file body.\n",
         schema_description()
     )
 }
@@ -802,7 +825,6 @@ pub(crate) fn input_guidance(summarized: bool) -> &'static str {
 /// Named attempts of the bounded review retry ladder, in order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReviewAttempt {
-    FullInput,
     ReducedInput,
     VerdictOnly,
 }
@@ -810,35 +832,50 @@ pub(crate) enum ReviewAttempt {
 impl ReviewAttempt {
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::FullInput => "full input",
             Self::ReducedInput => "reduced input",
             Self::VerdictOnly => "verdict-only",
         }
     }
 }
 
-/// The attempt that follows the given number of completed corrections.
-pub(crate) const fn attempt_after(corrections: usize) -> ReviewAttempt {
-    if corrections <= 1 {
-        ReviewAttempt::ReducedInput
-    } else {
+/// The attempt that follows the given number of completed corrections. Every named unreadable
+/// outcome asks for a verdict-only reply immediately, because repeating the full input is what made
+/// the turn too long in the first place. A `review_output_length` turn is re-asked rather than
+/// dropped: the provider's limit is fixed for the node, so the only way to fit is the compact
+/// verdict shape the verdict-only attempt requests.
+pub(crate) fn attempt_after(corrections: usize, reason: &str) -> ReviewAttempt {
+    if is_unreadable(reason) || corrections > 1 {
         ReviewAttempt::VerdictOnly
+    } else {
+        ReviewAttempt::ReducedInput
     }
 }
 
-/// A verdict-only retry request: the compact skeleton, the rejection reason, and no prose.
+/// A short phrase naming why the previous turn produced no readable verdict.
+pub(crate) fn reason_phrase(reason: &str) -> &'static str {
+    match reason {
+        LENGTH_REASON => "stopped at the provider output limit before the verdict ended",
+        EMPTY_REASON => "carried no final assistant message",
+        UNFINISHED_REASON => "ended mid-JSON before the verdict was closed",
+        _ => "did not match the bounded verdict shape",
+    }
+}
+
+/// A verdict-only retry request: the compact skeleton, the named reason, and no prose.
 pub(crate) fn verdict_only_prompt(
     contract: &super::NodeResponseContract,
     error: &super::NodeResponseError,
     attempt: ReviewAttempt,
+    reason: &str,
 ) -> String {
     let skeleton = serde_json::to_string(&verdict_skeleton(contract))
         .unwrap_or_else(|_| "{\"response\":null}".to_owned());
     format!(
-        "Review attempt ({}) after an unreadable verdict. Return only the bounded verdict object \
-         and no prose. Do not re-read the whole tree, and never quote a diff, log, or file body. \
-         Rejection detail: {}\nRequired response skeleton:\n{skeleton}\n",
+        "Review attempt ({}) after an unreadable verdict ({reason}): the previous reply {}. Return \
+         only the bounded verdict object and no prose. Do not re-read the whole tree, and never \
+         quote a diff, log, or file body. Rejection detail: {}\nRequired response skeleton:\n{skeleton}\n",
         attempt.label(),
+        reason_phrase(reason),
         error
     )
 }
@@ -906,24 +943,27 @@ fn has_field(payload: &PayloadType, wanted: &str) -> bool {
     }
 }
 
-/// A run-record receipt for an exhausted review attempt: the kept head plus the reason.
-pub(crate) fn truncation_receipt(
-    input: &Value,
-    reason: &str,
-    attempts: usize,
-    corrections: &[String],
-) -> Value {
+/// A run-record receipt for an exhausted review attempt: the kept head plus every attempt's
+/// named reason and provider evidence.
+///
+/// `headRevision` is host-authored provenance, and it is `null` only when the run supplied none (a
+/// plain task, or a host that did not resolve a review scope). The reviewer then verified whatever
+/// head its own workspace held; `headSource` says which of the two the receipt describes, so an
+/// absent revision is reported rather than mistaken for an empty or unknown commit id.
+pub(crate) fn truncation_receipt(input: &Value, reason: &str, records: &[AttemptRecord]) -> Value {
+    let head = head_revision(input);
+    let source = if head.is_some() {
+        "reviewScope"
+    } else {
+        "workspace"
+    };
     json!({
         "reviewReceipt": {
-            HEAD_REVISION_FIELD: head_revision(input),
+            HEAD_REVISION_FIELD: head,
+            "headSource": source,
             "reason": reason,
-            "attempts": attempts,
-            "attemptLabels": [
-                ReviewAttempt::FullInput.label(),
-                ReviewAttempt::ReducedInput.label(),
-                ReviewAttempt::VerdictOnly.label()
-            ],
-            "corrections": corrections
+            "attempts": records.len(),
+            "records": records,
         }
     })
 }

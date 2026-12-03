@@ -38,6 +38,9 @@ pub(super) struct OpenCodeTranscript {
     rejection: Option<NodeRunnerError>,
     seen: BTreeSet<String>,
     usage: Option<TokenUsageDelta>,
+    /// OpenCode reports reasoning separately from output; keep it for the review receipt without
+    /// changing the neutral output counter's definition.
+    reasoning_tokens: Option<TokenCount>,
     usage_invalid: bool,
 }
 
@@ -57,6 +60,7 @@ impl OpenCodeTranscript {
             rejection: None,
             seen: BTreeSet::new(),
             usage: None,
+            reasoning_tokens: None,
             usage_invalid: false,
         }
     }
@@ -224,6 +228,15 @@ impl OpenCodeTranscript {
         if self.usage_invalid {
             return;
         }
+        if let Some(reasoning) = value
+            .and_then(|value| value.get("reasoning"))
+            .and_then(token)
+        {
+            self.reasoning_tokens = match self.reasoning_tokens {
+                None => Some(reasoning),
+                Some(total) => total.checked_add(reasoning),
+            };
+        }
         let parsed = value.and_then(usage);
         match (self.usage, parsed) {
             (None, Some(current)) => self.usage = Some(current),
@@ -313,8 +326,15 @@ impl ProviderTranscript for OpenCodeTranscript {
         if (self.is_success() && process_failure.is_none())
             || self.settles_unfinished_answer(process_failure.as_ref())
         {
+            let usage = self.token_usage();
             return Ok(ProviderAttempt::Complete(ProviderResult {
                 session_id: self.session_id,
+                evidence: crate::native_v2_runner::TurnEvidence {
+                    output_tokens: usage.map(|usage| usage.output_tokens),
+                    reasoning_tokens: self.reasoning_tokens,
+                    final_message_bytes: self.text.len(),
+                    ..crate::native_v2_runner::TurnEvidence::default()
+                },
                 message: self.text,
             }));
         }

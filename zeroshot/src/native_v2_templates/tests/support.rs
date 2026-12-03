@@ -267,25 +267,30 @@ pub(super) fn settled_review_execution_with_output(
     )
 }
 
+/// The named review outcomes that keep a reviewed head, as the template's reviewers publish them.
+pub(super) const TRUNCATED_REVIEW_REASONS: [&str; 3] = TRUNCATED_LABELS;
+
 pub(super) fn settled_truncated_review(
     spec: SettledExecutionSpec<'_>,
+    reason: &str,
     diagnostic: &str,
     output: serde_json::Value,
 ) -> DurableExecution {
-    settled_truncated_review_with_verdict(spec, REJECTED_LABEL, diagnostic, output)
+    settled_truncated_review_with_verdict(spec, (REJECTED_LABEL, reason), diagnostic, output)
 }
 
 pub(super) fn settled_truncated_accepted_review(
     spec: SettledExecutionSpec<'_>,
+    reason: &str,
     diagnostic: &str,
     output: serde_json::Value,
 ) -> DurableExecution {
-    settled_truncated_review_with_verdict(spec, ACCEPTED_LABEL, diagnostic, output)
+    settled_truncated_review_with_verdict(spec, (ACCEPTED_LABEL, reason), diagnostic, output)
 }
 
 fn settled_truncated_review_with_verdict(
     spec: SettledExecutionSpec<'_>,
-    verdict: &str,
+    (verdict, reason): (&str, &str),
     diagnostic: &str,
     output: serde_json::Value,
 ) -> DurableExecution {
@@ -300,7 +305,7 @@ fn settled_truncated_review_with_verdict(
                 ),
                 (
                     FieldName::new("truncated").assert_value(),
-                    EnumLabel::new("true").assert_value(),
+                    EnumLabel::new(reason).assert_value(),
                 ),
             ]),
             diagnostic: json!({DIAGNOSTIC_MESSAGE_FIELD:diagnostic}),

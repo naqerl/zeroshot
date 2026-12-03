@@ -542,7 +542,9 @@ fn template_validation_input(template: BuiltinGraphTemplate) -> serde_json::Valu
         return serde_json::json!({
             "task":"Validate the judge without a source or credential",
             "traits":"[{\"id\":\"quality\",\"description\":\"Review quality\"}]",
-            "patch":""
+            "repository":"acme/project",
+            "baseRevision":"a".repeat(40),
+            "tipRevision":"b".repeat(40),
         });
     }
     if !matches!(

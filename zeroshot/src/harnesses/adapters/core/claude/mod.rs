@@ -434,7 +434,8 @@ async fn resolve_claude_attempt(
         &result.message,
         ResponseDelivery::StructuredOutput,
         Some(turn.execution.workspace()),
-    )?;
+    )?
+    .with_evidence(result.evidence);
     state
         .retry
         .report_correction(

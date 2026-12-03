@@ -822,7 +822,7 @@ async fn all_supported_builtin_graphs_keep_success_independent_of_receipt_projec
                 }
                 json!({"url":url,"context":context})
             } else if template == BuiltinGraphTemplate::EvalJudge {
-                json!({"task":"Judge this change","traits":"[{\"id\":\"quality\",\"description\":\"Review quality\"}]","patch":""})
+                json!({"task":"Judge this change","traits":"[{\"id\":\"quality\",\"description\":\"Review quality\"}]","repository":"acme/project","baseRevision":"a".repeat(40),"tipRevision":"b".repeat(40)})
             } else {
                 json!({"task":"Implement this change"})
             };
