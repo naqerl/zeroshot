@@ -461,6 +461,8 @@ async fn wave8_cli_contract_validate_only_preflight_materializes_without_backend
         validate_only: true,
         submission_key: None,
         forward_github_token: false,
+        build_cache: Default::default(),
+        cold_nodes: Vec::new(),
     };
     let mut output = Vec::new();
     assert_eq!(
@@ -758,6 +760,8 @@ fn intent_command(selection: RunSelection) -> RunCommand {
         validate_only: false,
         submission_key: None,
         forward_github_token: false,
+        build_cache: Default::default(),
+        cold_nodes: Vec::new(),
     }
 }
 

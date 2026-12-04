@@ -479,3 +479,60 @@ async fn rebind_and_resume_refuse_changed_source_authorization() {
         Err(RunEnvironmentError::MissingConnection(_))
     ));
 }
+
+#[tokio::test]
+async fn cold_node_drops_only_client_authored_names_beside_operator_overrides() {
+    let worker = NodeName::new("worker").assert_value();
+    let verifier = NodeName::new("verify").assert_value();
+    let node = NodeRuntimeBinding::Agent {
+        lane: None,
+        model: ModelId::new("gpt-5.6").assert_value(),
+        effort: None,
+        harness_config: None,
+        context_window: None,
+        max_tokens: None,
+        session_scope: SessionScope::Execution,
+        connections: DeclaredConnections::default(),
+    };
+    let mut runtime = crate::native_v2_candidate::test_support::codex_runtime(
+        run_size("small"),
+        BTreeMap::from([(worker.clone(), node.clone()), (verifier.clone(), node)]),
+    );
+    let cargo = EnvironmentVariableName::new("CARGO_TARGET_DIR").assert_value();
+    let go = EnvironmentVariableName::new("GOCACHE").assert_value();
+    let npm = EnvironmentVariableName::new("npm_config_cache").assert_value();
+    runtime.cold_nodes_mut().insert(verifier.clone());
+    *runtime.shared_path_mut() = Some(openengine_cluster_protocol::SharedPathAdmission::shared(
+        "/durable/repository",
+        [cargo.clone(), npm.clone()].into_iter().collect(),
+    ));
+    let environment = RunEnvironment::exact(
+        &runtime,
+        Some(&RuntimeEnvironment {
+            variables: BTreeMap::from([
+                (cargo.clone(), "/durable/repository/cargo-target".to_owned()),
+                (go.clone(), "/operator/go-build".to_owned()),
+                (npm.clone(), "/durable/repository/npm-cache".to_owned()),
+            ]),
+            ..RuntimeEnvironment::default()
+        }),
+        BTreeMap::new(),
+    )
+    .assert_value();
+
+    let warm = environment
+        .resolve_for_node(&worker, &runtime.nodes()[&worker])
+        .await
+        .assert_value();
+    assert_eq!(warm.get(&cargo), Some("/durable/repository/cargo-target"));
+    assert_eq!(warm.get(&npm), Some("/durable/repository/npm-cache"));
+    assert_eq!(warm.get(&go), Some("/operator/go-build"));
+
+    let cold = environment
+        .resolve_for_node(&verifier, &runtime.nodes()[&verifier])
+        .await
+        .assert_value();
+    assert!(cold.get(&cargo).is_none());
+    assert!(cold.get(&npm).is_none());
+    assert_eq!(cold.get(&go), Some("/operator/go-build"));
+}

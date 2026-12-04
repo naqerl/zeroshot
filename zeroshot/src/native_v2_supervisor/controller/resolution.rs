@@ -64,7 +64,11 @@ impl NativeV2Supervisor {
     ) -> Result<InitialEnvironment, NativeV2SupervisorError> {
         let mut delay = INITIAL_RETRY_DELAY;
         loop {
-            match self.environment.resolve(&invocation.binding).await {
+            match self
+                .environment
+                .resolve_for_node(&invocation.reference.node, &invocation.binding)
+                .await
+            {
                 Ok(environment) => return Ok(InitialEnvironment::Ready(environment)),
                 Err(RunEnvironmentError::ResolutionUnavailable) => {
                     self.log_resolution_retry(&invocation.reference, delay)

@@ -642,6 +642,7 @@ impl AcpSession {
         let digest = submission_digest(&submission)?;
         let submission_key = submission.submission_key.clone();
         let admitted = admit_submission(submission).await?;
+        let admitted_runtime = admitted.runtime.clone();
         let storage = create_local_run_storage(&self.state_root, &run_id)?;
         let paths = PortableControllerPaths::new(storage);
         let leases = Arc::new(TurnLeases::acquire(&paths)?);
@@ -657,8 +658,12 @@ impl AcpSession {
         {
             CreateRunOutcome::Created(stored) | CreateRunOutcome::Existing(stored) => stored,
         };
-        crate::native_v2_supervisor::logging::record_run_version(ledger.as_ref(), &mut stored)
-            .await?;
+        crate::native_v2_supervisor::logging::record_run_version(
+            ledger.as_ref(),
+            &mut stored,
+            Some(&admitted_runtime),
+        )
+        .await?;
         Ok(PreparedTurn {
             run_id,
             ledger,

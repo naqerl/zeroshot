@@ -31,22 +31,30 @@ pub(crate) fn checkpoint_capture_log(completed: bool) -> Result<RunEvent, RunLed
 pub(crate) async fn record_run_version(
     ledger: &dyn RunLedger,
     stored: &mut StoredRun,
+    runtime: Option<&openengine_cluster_protocol::RuntimePlan>,
 ) -> Result<(), RunLedgerError> {
     if cursor_sequence(&stored.snapshot.cursor)? == 0 {
+        let mut events = vec![RunEvent::SafeLog {
+            execution: None,
+            diagnostic: None,
+            timestamp: crate::native_v2_runner::current_timestamp(),
+            stream: SafeLogStream::System,
+            line: SafeLogLine::new(concat!("Zeroshot version: ", env!("CARGO_PKG_VERSION")))?,
+        }];
+        if let Some(runtime) = runtime.filter(|runtime| runtime.shared_path().is_some()) {
+            events.push(RunEvent::SafeLog {
+                execution: None,
+                diagnostic: None,
+                timestamp: crate::native_v2_runner::current_timestamp(),
+                stream: SafeLogStream::System,
+                line: SafeLogLine::new(
+                    openengine_cluster_protocol::SharedPathClientReport::from_runtime(runtime)
+                        .to_string(),
+                )?,
+            });
+        }
         stored.snapshot = ledger
-            .append(
-                &stored.snapshot.run_id,
-                vec![RunEvent::SafeLog {
-                    execution: None,
-                    diagnostic: None,
-                    timestamp: crate::native_v2_runner::current_timestamp(),
-                    stream: SafeLogStream::System,
-                    line: SafeLogLine::new(concat!(
-                        "Zeroshot version: ",
-                        env!("CARGO_PKG_VERSION")
-                    ))?,
-                }],
-            )
+            .append(&stored.snapshot.run_id, events)
             .await?
             .snapshot;
     }

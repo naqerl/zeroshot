@@ -69,6 +69,14 @@ pub trait TargetControlAuthority: Send + Sync {
             "target does not advertise run sizes",
         ))
     }
+
+    async fn shared_paths(
+        &self,
+        _target: &TargetRecord,
+    ) -> Result<Option<openengine_cluster_protocol::TargetSharedPathsDiscovery>, TargetAuthorityError>
+    {
+        Ok(None)
+    }
     async fn login(&self, target: &TargetRecord) -> Result<(), TargetAuthorityError>;
     /// Delete locally stored authentication without contacting the target.
     async fn forget(&self, _target: &TargetRecord) -> Result<(), TargetAuthorityError> {

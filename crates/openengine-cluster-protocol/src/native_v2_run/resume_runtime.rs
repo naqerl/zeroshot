@@ -93,6 +93,8 @@ impl UniformRuntimePlan {
             workspace_checkpoints: self.workspace_checkpoints,
             active_memory: self.active_memory,
             global_agents: self.global_agents,
+            cold_nodes: Default::default(),
+            shared_path: None,
             nodes,
         }
     }

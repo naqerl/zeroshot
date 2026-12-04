@@ -38,6 +38,12 @@ pub struct RuntimePlan {
     pub active_memory: ActiveMemoryConfig,
     #[serde(default, skip_serializing_if = "GlobalAgentsConfig::is_default")]
     pub global_agents: GlobalAgentsConfig,
+    /// Node names launched without the shared-path variables.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cold_nodes: BTreeSet<NodeName>,
+    /// Client-authored durable-path admission; values travel only through the environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_path: Option<crate::SharedPathAdmission>,
     pub nodes: BTreeMap<NodeName, NodeRuntimeBinding>,
 }
 
@@ -79,6 +85,8 @@ impl RuntimePlan {
             workspace_checkpoints: true,
             active_memory: ActiveMemoryConfig::default(),
             global_agents: GlobalAgentsConfig::default(),
+            cold_nodes: BTreeSet::new(),
+            shared_path: None,
             nodes,
         }
     }
@@ -104,6 +112,24 @@ impl RuntimePlan {
     #[must_use]
     pub const fn size(&self) -> Option<&RunSize> {
         self.size.as_ref()
+    }
+
+    #[must_use]
+    pub const fn cold_nodes(&self) -> &BTreeSet<NodeName> {
+        &self.cold_nodes
+    }
+
+    pub fn cold_nodes_mut(&mut self) -> &mut BTreeSet<NodeName> {
+        &mut self.cold_nodes
+    }
+
+    #[must_use]
+    pub const fn shared_path(&self) -> Option<&crate::SharedPathAdmission> {
+        self.shared_path.as_ref()
+    }
+
+    pub fn shared_path_mut(&mut self) -> &mut Option<crate::SharedPathAdmission> {
+        &mut self.shared_path
     }
 
     #[must_use]

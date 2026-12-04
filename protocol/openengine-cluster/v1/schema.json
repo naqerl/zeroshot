@@ -7648,6 +7648,17 @@
         "activeMemory": {
           "$ref": "#/$defs/ActiveMemoryConfig"
         },
+        "coldNodes": {
+          "description": "Node names launched without the shared-path variables.",
+          "items": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$",
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "globalAgents": {
           "$ref": "#/$defs/GlobalAgentsConfig"
         },
@@ -7680,6 +7691,17 @@
           "minLength": 1,
           "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
           "type": "string"
+        },
+        "sharedPath": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SharedPathAdmission"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Client-authored durable-path admission; values travel only through the environment."
         },
         "size": {
           "description": "Omission asks the selected target to choose its advertised default.",
@@ -7752,6 +7774,35 @@
         "node_instance"
       ],
       "type": "string"
+    },
+    "SharedPathAdmission": {
+      "additionalProperties": false,
+      "description": "Client-authored admission carried beside a runtime plan. Values still travel only as declared\nenvironment variables; this records which of them this client set and why a run is cold.",
+      "properties": {
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "variables": {
+          "items": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "type": "object"
     },
     "SourceForgeIdentity": {
       "additionalProperties": false,

@@ -8,7 +8,21 @@ pub(super) fn validate_graph_bindings(
     let declarations = executable_declarations(&graph.root);
     validate_executable_bindings(&declarations, runtime, context)?;
     validate_network_bindings(graph, runtime)?;
+    validate_cold_nodes(runtime)?;
     Ok(declarations)
+}
+
+fn validate_cold_nodes(runtime: &RuntimePlan) -> Result<(), NativeV2AdmissionError> {
+    if let Some(node) = runtime
+        .cold_nodes()
+        .iter()
+        .find(|node| !runtime.nodes().contains_key(*node))
+    {
+        return Err(NativeV2AdmissionError::InvalidRuntime(format!(
+            "cold node {node} has no runtime binding"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_network_bindings(

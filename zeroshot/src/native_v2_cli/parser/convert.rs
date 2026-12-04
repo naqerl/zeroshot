@@ -623,6 +623,16 @@ impl RunArgs {
             validate_only: self.validate_only,
             submission_key: submission_key(self.submission_key)?,
             forward_github_token: self.forward_gh_token,
+            build_cache: match self.build_cache.as_str() {
+                "cold" => crate::native_v2_cli::BuildCacheMode::Cold,
+                _ => crate::native_v2_cli::BuildCacheMode::Shared,
+            },
+            cold_nodes: self
+                .cold_node
+                .into_iter()
+                .map(openengine_cluster_protocol::NodeName::new)
+                .collect::<Result<_, _>>()
+                .map_err(|error| usage(format!("invalid --cold-node: {error}")))?,
         })))
     }
 }

@@ -196,6 +196,16 @@ where
         self.connector.sizes(name).await
     }
 
+    async fn target_shared_paths(
+        &self,
+        target: Option<&str>,
+    ) -> Result<Option<openengine_cluster_protocol::TargetSharedPathsDiscovery>, NativeV2CliError>
+    {
+        self.connector
+            .shared_paths(require_named_target(target)?)
+            .await
+    }
+
     async fn default_resource_scope(
         &self,
         target: Option<&str>,

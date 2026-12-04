@@ -214,6 +214,7 @@ async fn local_review_checks_head_and_tracked_files_without_changing_the_worktre
     let input = super::super::SubmissionInput {
         review: Some(snapshot),
         environment: None,
+        shared_paths: None,
     };
     let mut params =
         super::super::prepare_submission_with_environment(&run, profile, |_| None, input)
@@ -452,6 +453,7 @@ async fn local_preparation_refuses_unborn_checkout_and_absent_admitted_source() 
         super::super::SubmissionInput {
             review: Some(snapshot),
             environment: None,
+            shared_paths: None,
         },
     )
     .assert_value();

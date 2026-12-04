@@ -74,6 +74,13 @@ pub trait TargetConnector: Send + Sync {
             "target does not advertise run sizes".to_owned(),
         ))
     }
+    async fn shared_paths(
+        &self,
+        _name: &str,
+    ) -> Result<Option<openengine_cluster_protocol::TargetSharedPathsDiscovery>, NativeV2CliError>
+    {
+        Ok(None)
+    }
     async fn default_resource_scope(
         &self,
         _name: &str,

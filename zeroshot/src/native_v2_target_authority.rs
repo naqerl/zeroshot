@@ -98,6 +98,10 @@ pub trait TargetControllerFactory: Send + Sync {
         None
     }
 
+    fn shared_paths(&self) -> Option<openengine_cluster_protocol::TargetSharedPathsDiscovery> {
+        None
+    }
+
     /// Host-enabled lanes; absent only for older or custom factories without a catalog.
     fn runtime_harnesses(
         &self,
