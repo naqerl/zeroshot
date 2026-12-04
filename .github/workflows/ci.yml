@@ -403,9 +403,6 @@ jobs:
         with:
           toolchain: 1.97.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
-        with:
-          python-version: '3.12'
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
           node-version: 24
@@ -630,10 +627,6 @@ jobs:
             --tmpfs /work:rw,nosuid,nodev,exec,size=512m,mode=0700,uid=10001,gid=10001 \
             --user 10001:10001 --env HOME=/work \
             --entrypoint pi zeroshot-target:ci --version
-          docker run --rm --platform linux/amd64 --network none --read-only \
-            --tmpfs /work:rw,nosuid,nodev,exec,size=512m,mode=0700,uid=10001,gid=10001 \
-            --user 10001:10001 --env HOME=/work \
-            --entrypoint agy zeroshot-target:ci --version
 
       - name: Smoke GitHub delivery pagination
         run: |
