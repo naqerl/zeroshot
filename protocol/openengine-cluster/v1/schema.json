@@ -1954,7 +1954,7 @@
             "reason": {
               "maxLength": 128,
               "minLength": 1,
-              "pattern": "^(?!(?:unhandled|runtime_failed|runtime_lost|environment_setup_failed|environment_startup_failed|environment_preparation_timeout|context_checkout_unavailable)$)[A-Za-z_][A-Za-z0-9_.-]*$",
+              "pattern": "^(?!(?:unhandled|runtime_failed|runtime_lost|storage_failed|environment_setup_failed|environment_startup_failed|environment_preparation_timeout|context_checkout_unavailable)$)[A-Za-z_][A-Za-z0-9_.-]*$",
               "type": "string"
             }
           },
@@ -5989,6 +5989,13 @@
         },
         "deliveryReceipt": {
           "description": "Confirmed native delivery evidence, independent of the graph's terminal output."
+        },
+        "salvagedRef": {
+          "description": "Run-scoped ref that retains a worker commit after a failed run. Never the PR branch.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "tokenUsage": {
           "anyOf": [

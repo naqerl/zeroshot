@@ -97,6 +97,7 @@ pub(super) fn run_metadata(snapshot: &RunSnapshot) -> RunMetadata {
         },
         token_usage: snapshot.token_usage.clone(),
         delivery_receipt: snapshot.delivery_receipt(),
+        salvaged_ref: snapshot.salvaged_ref.clone(),
     }
 }
 

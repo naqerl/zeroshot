@@ -213,6 +213,7 @@ fn watch_fixture() -> Value {
                         complete: true,
                     }),
                 delivery_receipt: None,
+                salvaged_ref: None,
                 },
             },
         }

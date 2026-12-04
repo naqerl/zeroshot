@@ -23,6 +23,13 @@ impl ProductionCapsuleAllocator {
         let tools_directory = environment::tools_directory(run_root)
             .to_string_lossy()
             .into_owned();
+        super::cache::prepare(
+            run_root,
+            process_pool
+                .identity(crate::execution::process::HostedProcessScope::Writer)
+                .map_err(|_| CapsuleAllocationUnavailable::Runtime)?,
+        )
+        .map_err(|_| CapsuleAllocationUnavailable::Runtime)?;
         let registry = HarnessRegistry::core();
         admitted
             .runtime
@@ -36,6 +43,7 @@ impl ProductionCapsuleAllocator {
                 .ok_or(CapsuleAllocationUnavailable::Runtime)?;
                 let mut base_environment = launch.environment;
                 base_environment.insert("ZEROSHOT_TOOLS".to_owned(), tools_directory.clone());
+                base_environment.extend(super::cache::process_environment(run_root));
                 if !admitted.context_sources.is_empty() {
                     base_environment.extend(super::context::process_environment(run_root));
                 }

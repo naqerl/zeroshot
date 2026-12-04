@@ -259,6 +259,10 @@ fn apply_event_kind(
         RunEvent::Suspended { suspension } => apply_suspension(snapshot, suspension),
         RunEvent::Vector { vector } => apply_vector_event(snapshot, vector),
         RunEvent::ForceStopRequested => apply_force_stop(snapshot),
+        RunEvent::WorkspaceSalvaged { reference } => {
+            snapshot.salvaged_ref = Some(reference.clone());
+            Ok(())
+        }
         RunEvent::Terminal { result } => apply_terminal(snapshot, result),
     }
 }

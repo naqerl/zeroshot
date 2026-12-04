@@ -31,7 +31,7 @@ mod state;
 #[path = "v2_run_ledger/storage_failure.rs"]
 mod storage_failure;
 
-pub use storage_failure::SqliteStorageError;
+pub use storage_failure::{SqliteStorageError, StorageEvidence, StorageOccupant};
 
 pub use state::merge_usage;
 pub(crate) use state::validate_admitted_run;
@@ -159,6 +159,9 @@ pub struct RunSnapshot {
     pub token_usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_context: Option<Box<FailureContext>>,
+    /// Run-scoped ref that retained a worker commit after a failed run. Never the PR branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salvaged_ref: Option<String>,
 }
 
 fn no_reserved_instances(value: &u64) -> bool {
@@ -262,6 +265,7 @@ impl RunSnapshot {
             terminal_recorded_at: None,
             token_usage: None,
             failure_context: None,
+            salvaged_ref: None,
         }
     }
 
@@ -439,6 +443,9 @@ pub enum RunEvent {
         vector: openengine_cluster_protocol::RunVector,
     },
     ForceStopRequested,
+    WorkspaceSalvaged {
+        reference: String,
+    },
     Terminal {
         result: TerminalResult,
     },

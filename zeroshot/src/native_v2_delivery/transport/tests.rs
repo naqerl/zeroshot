@@ -379,6 +379,28 @@ fn git_ref_evidence_accepts_sha256_and_rejects_wrong_or_duplicate_refs() {
     }
 }
 
+#[test]
+fn retention_refs_are_run_scoped_and_reject_branch_or_path_traversal_names() {
+    for valid in [
+        "refs/zeroshot/runs/run-1",
+        "refs/zeroshot/runs/01a2323e-e9f5",
+        "refs/zeroshot/runs/run_1.2",
+    ] {
+        assert!(valid_retention_ref(valid), "{valid}");
+    }
+    for invalid in [
+        "refs/heads/main",
+        "refs/zeroshot/runs/",
+        "refs/zeroshot/runs/../main",
+        "refs/zeroshot/runs/a/b",
+        "refs/zeroshot/runs/a b",
+        "refs/zeroshot/runs/run-1.lock",
+        "refs/zeroshot/other/run-1",
+    ] {
+        assert!(!valid_retention_ref(invalid), "{invalid}");
+    }
+}
+
 #[tokio::test]
 async fn sha256_source_checkout_and_exact_candidate_push_use_the_admitted_object_format() {
     let Some(repository) = Repository::with_format("sha256") else {

@@ -43,8 +43,12 @@ impl RuntimeObservation {
         };
         if cursor_sequence(&current.at_cursor)? >= cursor_sequence(&runtime.last.at_cursor)? {
             let failure = runtime.failed.then(|| runtime.last.status.clone());
+            let salvaged_ref = runtime.metadata.salvaged_ref.clone();
             runtime.last = current;
             runtime.metadata = run_metadata(snapshot);
+            if runtime.metadata.salvaged_ref.is_none() {
+                runtime.metadata.salvaged_ref = salvaged_ref;
+            }
             runtime.context = snapshot.failure_context.clone();
             if snapshot.terminal.is_none()
                 && snapshot.phase != RunPhase::Suspended
@@ -63,6 +67,18 @@ impl RuntimeObservation {
         Ok(runtime.last.clone())
     }
 
+    pub(super) fn record_salvage(&self, run_id: &RunId, reference: &str) {
+        if let Some(runtime) = self.entries().get_mut(run_id) {
+            runtime.metadata.salvaged_ref = Some(reference.to_owned());
+            match &mut runtime.last.status {
+                RunStatus::Finished { metadata, .. } | RunStatus::Suspended { metadata, .. } => {
+                    metadata.salvaged_ref = Some(reference.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(super) fn fail(&self, run_id: &RunId, cause: Option<&str>) {
         if let Some(runtime) = self.entries().get_mut(run_id) {
             runtime.failed = true;
@@ -70,13 +86,16 @@ impl RuntimeObservation {
                 runtime.last.status,
                 RunStatus::Finished { .. } | RunStatus::Suspended { .. }
             ) {
-                let context = unpersisted_context(runtime.context.clone(), cause);
+                let reason = cause.map_or(
+                    "runtime_failed",
+                    crate::native_v2_supervisor::terminal_failure_reason,
+                );
+                let context = unpersisted_context(runtime.context.clone(), cause, reason);
                 runtime.last.status = RunStatus::Finished {
                     metadata: runtime.metadata.clone(),
                     terminal_result: TerminalResult::Failed {
                         context,
-                        reason: EnumLabel::new("runtime_failed")
-                            .expect("static runtime failure reason"),
+                        reason: EnumLabel::new(reason).expect("static runtime failure reason"),
                     },
                 };
             }
@@ -130,14 +149,20 @@ fn refresh_failure_context(terminal: &mut TerminalResult, current: Option<&Failu
 fn unpersisted_context(
     context: Option<Box<FailureContext>>,
     cause: Option<&str>,
+    reason: &str,
 ) -> Option<Box<FailureContext>> {
     let Some(cause) = cause else {
         return context;
     };
     let mut context = context.unwrap_or_default();
     if context.primary.is_none() {
+        let prefix = if reason == "storage_failed" {
+            "Storage failed"
+        } else {
+            "Runtime failed"
+        };
         let message = crate::native_v2_runner::bounded_log_text(
-            format!("Runtime failed: {cause}"),
+            format!("{prefix}: {cause}"),
             crate::v2_run_ledger::MAX_SAFE_LOG_BYTES / 2,
         );
         context.primary = Some(FailureDiagnostic {

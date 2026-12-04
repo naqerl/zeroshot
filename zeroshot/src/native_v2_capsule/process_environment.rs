@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(crate) const MINIMAL_ENVIRONMENT_NAMES: [&str; 9] = [
+pub(crate) const MINIMAL_ENVIRONMENT_NAMES: [&str; 11] = [
     "HOME",
     "LANG",
     "LC_ALL",
@@ -12,6 +12,9 @@ pub(crate) const MINIMAL_ENVIRONMENT_NAMES: [&str; 9] = [
     "ZEROSHOT_TOOLS",
     "ZEROSHOT_CONTEXT",
     "GIT_CONFIG_GLOBAL",
+    // One run-scoped build cache shared by every node, outside the delivered workspace.
+    "CARGO_HOME",
+    "CARGO_TARGET_DIR",
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
