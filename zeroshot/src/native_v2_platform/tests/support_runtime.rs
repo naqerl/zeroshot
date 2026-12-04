@@ -319,7 +319,12 @@ pub(super) fn assert_runtime_failure(result: &TerminalResult, explanation: &str)
     else {
         panic!("runtime failure lost its context: {result:?}");
     };
-    assert_eq!(reason.as_str(), "runtime_failed");
+    let expected = if explanation.contains("run ledger SQLite storage failed") {
+        "storage_failed"
+    } else {
+        "runtime_failed"
+    };
+    assert_eq!(reason.as_str(), expected);
     let primary = context.primary.as_ref().assert_value_with("runtime cause");
     assert!(
         primary.message.as_str().contains(explanation),

@@ -146,6 +146,15 @@ pub struct SourcePushRequest {
     pub head_revision: String,
 }
 
+/// One run-scoped retention ref. It is never the PR branch and never creates a review.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceRetentionRefRequest {
+    pub workspace: PathBuf,
+    pub target: DeliveryTarget,
+    pub reference: String,
+    pub revision: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceReviewRequest {
     /// An owned review is refreshed by identity rather than rediscovered from branch history.
@@ -367,6 +376,15 @@ pub trait SourceDeliveryAuthority: Send + Sync {
         request: &SourcePushRequest,
         credential: SourceDeliveryCredential<'_>,
     ) -> Result<(), SourceDeliveryError>;
+
+    /// Publishes one run-scoped retention ref, without touching any branch or review.
+    async fn push_retention_ref(
+        &self,
+        _request: &SourceRetentionRefRequest,
+        _credential: SourceDeliveryCredential<'_>,
+    ) -> Result<(), SourceDeliveryError> {
+        Err(SourceDeliveryError::Rejected)
+    }
 
     /// Opens the review or updates the existing run-stable review after an authored loop revisit.
     async fn open_or_update_review(

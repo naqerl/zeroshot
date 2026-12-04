@@ -1,3 +1,4 @@
+mod cache;
 mod comment;
 mod context;
 mod delivery;
@@ -47,6 +48,9 @@ use crate::native_v2_supervisor::checkpoints::{
     RunCheckpointStore,
 };
 use crate::native_v2_target_authority::OperatorDiagnosticStore;
+use crate::native_v2_delivery::git::SystemGit;
+use crate::native_v2_delivery::transport::source_credential;
+use crate::source_code_provider::{SourceDeliveryAuthority, SourceRetentionRefRequest};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -277,6 +281,7 @@ impl ProductionCapsuleAllocator {
             portable_processes: self.portable_test_processes(),
             _loss_sender: loss_sender,
             cleanup_turn: Mutex::new(false),
+            retention: OnceLock::new(),
         });
         // Retain cleanup authority and the identity lease before checkout or retained-workspace
         // ownership transfer can start.
@@ -446,6 +451,23 @@ impl ProductionCapsuleAllocator {
         let delivery::PreparedDelivery { delivery, trusted } =
             self.prepare_delivery(request, &pending, &prepared).await?;
         let comment_delivery = self.candidate_comment_delivery(request, &pending, &prepared)?;
+        let retention = delivery.as_ref().map(|delivery| {
+            Arc::new(WorkspaceRetention {
+                run_id: pending.run_id.clone(),
+                workspace: delivery.config.workspace.clone(),
+                target: delivery.config.target.clone(),
+                git_program: delivery.config.git_program.clone(),
+                git_identity: delivery.config.git_identity,
+                authority: delivery.authority.clone(),
+                token: request.github_token.unwrap_or_default().to_owned(),
+                git_credentials: delivery.git_credentials.clone(),
+                base_revision: request
+                    .admitted
+                    .source
+                    .as_ref()
+                    .map(|source| source.revision.as_str().to_owned()),
+            })
+        });
         let PendingCapsule {
             run_id,
             state,
@@ -458,6 +480,9 @@ impl ProductionCapsuleAllocator {
             hosted_workspace,
             ..
         } = prepared;
+        if let Some(retention) = retention {
+            let _ = state.retention.set(retention);
+        }
         let memory = crate::active_memory::runtime::PreparedActiveMemory::prepare_hosted(
             crate::active_memory::runtime::MemoryPreparation {
                 admitted: request.admitted,
@@ -1035,6 +1060,7 @@ struct ProductionCapsuleState {
     // is observed on restart through durable reconciliation, never by allocating a replacement.
     _loss_sender: watch::Sender<bool>,
     cleanup_turn: Mutex<bool>,
+    retention: OnceLock<Arc<WorkspaceRetention>>,
 }
 
 impl ProductionCapsuleState {
@@ -1115,8 +1141,59 @@ struct ProductionCapsuleCleanup {
     active: Weak<Mutex<BTreeMap<RunId, Arc<ProductionCapsuleState>>>>,
 }
 
+/// Retains the worker's exact commit on a run-scoped ref before cleanup destroys the workspace.
+/// The delivery branch stays owned by the authored delivery node.
+struct WorkspaceRetention {
+    run_id: RunId,
+    workspace: PathBuf,
+    target: crate::source_code_provider::DeliveryTarget,
+    git_program: PathBuf,
+    git_identity: Option<HostedProcessIdentity>,
+    authority: Arc<dyn SourceDeliveryAuthority>,
+    token: String,
+    git_credentials: Option<GitTransportCredentials>,
+    base_revision: Option<String>,
+}
+
+impl WorkspaceRetention {
+    async fn publish(&self) -> Result<Option<String>, String> {
+        if !self.workspace.is_dir() {
+            return Err("the run workspace is unavailable for commit retention".to_owned());
+        }
+        let git = SystemGit::new(self.git_program.clone()).with_identity(self.git_identity);
+        let revision = git
+            .head_commit(&self.workspace)
+            .await
+            .map_err(|error| format!("cannot read the worker commit: {error}"))?;
+        if self.base_revision.as_deref() == Some(revision.as_str()) {
+            return Ok(None);
+        }
+        let reference = format!("refs/zeroshot/runs/{}", self.run_id.as_str());
+        let request = SourceRetentionRefRequest {
+            workspace: self.workspace.clone(),
+            target: self.target.clone(),
+            reference: reference.clone(),
+            revision,
+        };
+        let credential = source_credential(&self.token, self.git_credentials.as_ref())
+            .with_forge_token(&self.token);
+        self.authority
+            .push_retention_ref(&request, credential)
+            .await
+            .map_err(|error| format!("cannot publish {reference}: {error}"))?;
+        Ok(Some(reference))
+    }
+}
+
 #[async_trait]
 impl CapsuleCleanup for ProductionCapsuleCleanup {
+    async fn salvage(&self) -> Result<Option<String>, String> {
+        let Some(retention) = self.state.retention.get().cloned() else {
+            return Ok(None);
+        };
+        retention.publish().await
+    }
+
     async fn destroy_or_confirm_absent(
         &self,
         exit: RunRuntimeExit,
@@ -1493,6 +1570,8 @@ mod allocation_tests;
 mod cleanup_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod lifecycle_tests;
+#[cfg(all(test, unix))]
+mod retention_tests;
 #[cfg(all(test, unix))]
 mod test_support;
 #[cfg(all(test, target_os = "linux"))]

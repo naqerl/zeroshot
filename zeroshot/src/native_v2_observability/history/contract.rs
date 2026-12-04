@@ -11,7 +11,7 @@ use crate::v2_run_ledger::{cursor_for, cursor_sequence, RunPhase, MAX_REPLAY_EVE
 
 const DEFINITION_VERSION: u8 = 1;
 const PROJECTION_VERSION: u8 = 1;
-const RUNTIME_FAILURE_REASONS: [&str; 2] = ["runtime_failed", "runtime_lost"];
+const RUNTIME_FAILURE_REASONS: [&str; 3] = ["runtime_failed", "runtime_lost", "storage_failed"];
 
 /// An intentionally opaque semantic contract failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
