@@ -780,8 +780,16 @@ async fn coverage_contract_candidate_builders_bind_only_to_their_admitted_lane_a
 
     assert!(!CandidatePlacement::Capsule.is_local());
     assert!(CandidatePlacement::Local(SessionBoundary::Run).is_local());
+    assert!(!CandidatePlacement::SingleTenant.is_local());
+    assert!(!CandidatePlacement::Capsule.allows_scripts());
+    assert!(CandidatePlacement::SingleTenant.allows_scripts());
+    assert!(CandidatePlacement::Local(SessionBoundary::Run).allows_scripts());
     assert!(matches!(
         CandidatePlacement::Capsule.session_boundary(),
+        SessionBoundary::Run
+    ));
+    assert!(matches!(
+        CandidatePlacement::SingleTenant.session_boundary(),
         SessionBoundary::Run
     ));
     assert!(matches!(
@@ -1175,12 +1183,31 @@ fn candidate_source_has_no_route_to_the_replaced_runtime_paths() {
 #[path = "tests/fixtures.rs"]
 mod fixtures;
 use fixtures::{
-    claude_anthropic, codex_openai, copilot_github, RuntimePlanKind, admitted, agent_binding,
-    as_local, candidate_config, local_candidate_config, delivery_binding, harness_config, runtime,
-    shipping_graph, wait_for_terminal,
+    claude_anthropic, codex_openai, copilot_github, RuntimePlanKind, admitted, admitted_script,
+    agent_binding, as_local, candidate_config, local_candidate_config, delivery_binding,
+    harness_config, runtime, script_candidate_config, shipping_graph, wait_for_terminal,
 };
 
 use openengine_cluster_testkit::assertions::{AssertError, AssertValue, JsonAt};
+
+#[tokio::test]
+async fn only_single_tenant_and_local_placements_build_script_bindings() {
+    let repository = TempRepository::candidate();
+    let script = admitted_script().await;
+    assert_eq!(
+        build_native_v2_candidate(&script, script_candidate_config(&script, &repository))
+            .assert_error_with("a capsule keeps the script refusal"),
+        NativeV2CandidateError::ScriptLocalOnly
+    );
+    build_single_tenant_native_v2_candidate(
+        &script,
+        script_candidate_config(&script, &repository),
+        TrustedDeliveryCapabilities::default(),
+    )
+    .assert_value_with("a single-tenant direct target builds script nodes");
+    build_local_native_v2_candidate(&script, script_candidate_config(&script, &repository))
+        .assert_value_with("a local run still builds script nodes");
+}
 
 #[tokio::test]
 async fn candidate_delivery_applies_its_commit_identity_and_co_author_to_transport_commits() {

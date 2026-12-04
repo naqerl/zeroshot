@@ -468,3 +468,57 @@ async fn direct_target_keeps_ui_profiles_private_to_the_target_account() {
     drop(listener);
     drop(server);
 }
+
+#[tokio::test]
+async fn script_bindings_are_advertised_only_by_the_single_tenant_direct_target() {
+    for private in [false, true] {
+        let name = if private {
+            "target-serve-script-capsule"
+        } else {
+            "target-serve-script-direct"
+        };
+        let root = openengine_cluster_testkit::TemporaryDirectory::for_test(name);
+        let bootstrap_key = root.path("bootstrap-key");
+        if private {
+            std::fs::write(&bootstrap_key, "07".repeat(32)).assert_value();
+            #[cfg(unix)]
+            std::fs::set_permissions(&bootstrap_key, std::fs::Permissions::from_mode(0o600))
+                .assert_value();
+        }
+        let config = TargetServe {
+            listen: "127.0.0.1:0".parse().assert_value(),
+            public_origin: "http://127.0.0.1:8080".to_owned(),
+            storage: root.path("storage"),
+            operator_diagnostics_json: false,
+            bootstrap_key_file: private.then(|| bootstrap_key.clone()),
+        };
+        let (server, listener) = prepare_server(&config, &config.public_origin)
+            .await
+            .assert_value();
+        let address = listener.local_addr().assert_value();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(serve_prepared(server, listener, async {
+            let _ = stopped.await;
+        }));
+        let discovery: serde_json::Value =
+            reqwest::get(format!("http://{address}/.well-known/zeroshot-native-v2"))
+                .await
+                .assert_value()
+                .json()
+                .await
+                .assert_value();
+        assert_eq!(
+            discovery["extensions"].get("script_bindings").is_some(),
+            !private,
+            "private capsule: {private}"
+        );
+        if !private {
+            assert_eq!(
+                discovery["extensions"]["script_bindings"],
+                serde_json::json!({"kind":"openengine.script-bindings/v1"})
+            );
+        }
+        stop.send(()).assert_value();
+        serving.await.assert_value().assert_value();
+    }
+}

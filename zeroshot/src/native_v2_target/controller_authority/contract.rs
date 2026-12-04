@@ -75,6 +75,7 @@ pub(super) struct ControllerDescriptor {
     pub(super) request_ids: bool,
     pub(super) decision_models: bool,
     pub(super) git_transport: bool,
+    pub(super) script_bindings: bool,
     pub(super) run_workspaces: bool,
     pub(super) comment_delivery: bool,
     pub(super) task_resolution: Option<Url>,
@@ -128,6 +129,11 @@ pub(super) fn build_controller_descriptor(
         .git_transport
         .as_ref()
         .is_some_and(|marker| marker.kind == openengine_cluster_protocol::GIT_TRANSPORT_KIND);
+    let script_bindings = wire
+        .extensions
+        .script_bindings
+        .as_ref()
+        .is_some_and(|marker| marker.kind == openengine_cluster_protocol::SCRIPT_BINDINGS_KIND);
     let comment_delivery = wire
         .extensions
         .comment_delivery
@@ -191,6 +197,7 @@ pub(super) fn build_controller_descriptor(
             .is_some_and(|marker| marker.kind == openengine_cluster_protocol::REQUEST_WAIT_KIND),
         decision_models,
         git_transport,
+        script_bindings,
         run_workspaces,
         comment_delivery,
         task_resolution,

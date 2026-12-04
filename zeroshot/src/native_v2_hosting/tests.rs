@@ -40,7 +40,7 @@ fn contained_submissions_reject_source_absence_before_materializing_provider_acc
     let mut request = submission(runtime(BTreeSet::new()), &"a".repeat(40), "local-folder");
     request.source = None;
     let original_runtime = request.runtime.clone();
-    let error = prepare_contained_submission(&mut request, false)
+    let error = prepare_contained_submission(&mut request, false, false)
         .assert_error_with("contained runs need reproducible Git provenance");
     assert_eq!(error.kind(), TargetAuthorityErrorKind::Invalid);
     assert!(error.message().contains("resolved Git source"));
@@ -842,13 +842,56 @@ async fn assert_running_claude_home_if_root(
 fn unsupported_contained_targets_refuse_workspace_checkpoint_opt_out() {
     let mut request = submission(runtime(BTreeSet::new()), &"a".repeat(40), "local-folder");
     request.runtime.workspace_checkpoints = false;
-    let error = prepare_contained_submission(&mut request, false).assert_error();
+    let error = prepare_contained_submission(&mut request, false, false).assert_error();
     assert_eq!(error.kind(), TargetAuthorityErrorKind::Invalid);
     assert!(
         error
             .message()
             .contains("does not support disabling workspace checkpoints")
     );
+}
+
+fn script_runtime() -> RuntimePlan {
+    serde_json::from_value(json!({
+        "harness": "codex",
+        "provider": "openai",
+        "size": "small",
+        "nodes": {
+            "work": {"kind": "script", "command": ["python3", "retrieve.py"]}
+        }
+    }))
+    .assert_value_with("script runtime")
+}
+
+#[test]
+fn contained_admission_refuses_scripts_unless_the_host_is_single_tenant() {
+    let mut request = submission(script_runtime(), &"a".repeat(40), "script-refusal");
+    let error = prepare_contained_submission(&mut request, false, false).assert_error();
+    assert_eq!(error.kind(), TargetAuthorityErrorKind::Invalid);
+    assert!(
+        error
+            .message()
+            .contains("script bindings currently require local execution")
+    );
+
+    prepare_contained_submission(&mut request, false, true)
+        .assert_value_with("a single-tenant host admits its own scripts");
+}
+
+#[test]
+fn contained_resume_runtime_refuses_scripts_unless_the_host_is_single_tenant() {
+    let mut runtime = openengine_cluster_protocol::RunResumeRuntime::Exact {
+        runtime: script_runtime(),
+    };
+    let error = prepare_contained_resume_runtime(&mut runtime, false, false).assert_error();
+    assert_eq!(error.kind(), TargetAuthorityErrorKind::Invalid);
+    assert!(
+        error
+            .message()
+            .contains("script bindings currently require local execution")
+    );
+    prepare_contained_resume_runtime(&mut runtime, false, true)
+        .assert_value_with("a single-tenant host resumes its own scripts");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

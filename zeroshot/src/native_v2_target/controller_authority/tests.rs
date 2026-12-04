@@ -232,12 +232,23 @@ fn requested_size_is_not_a_client_capability_gate() {
 }
 
 #[test]
-fn script_bindings_are_refused_before_remote_submission() {
+fn script_bindings_are_refused_without_the_advertised_marker() {
     let plan = runtime(json!({"kind":"script", "command":["python3", "retrieve.py"]}));
     assert_eq!(
         require_runtime_capabilities(&with_marker(), &plan)
             .assert_error()
             .to_string(),
-        "script bindings currently require local execution"
+        "target does not advertise openengine.script-bindings/v1"
     );
+}
+
+#[test]
+fn script_bindings_are_accepted_when_the_target_advertises_them() {
+    let plan = runtime(json!({"kind":"script", "command":["python3", "retrieve.py"]}));
+    let controller = descriptor(
+        TargetDiscoveryDocument::direct(TargetAuthentication::None)
+            .with_node_runtime_lanes()
+            .with_script_bindings(),
+    );
+    require_runtime_capabilities(&controller, &plan).assert_value();
 }

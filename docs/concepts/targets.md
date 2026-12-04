@@ -102,6 +102,10 @@ selects the unique eligible HTTPS or SSH remote. For ambiguous remotes, set an u
 `--repository` with a credential-free clone URL or GitHub `owner/name`. Use `--branch` and
 `--revision` to select a branch and exact commit. Detached worktrees need repository and branch
 overrides. Generic Git transport requires a target advertising `openengine.git-transport/v1`.
+A single-tenant target started with `zeroshot target serve` also advertises
+`openengine.script-bindings/v1`, so graphs with [script
+bindings](../reference/runtime-plan.md#script) run there; hosted targets and private capsules do not
+advertise it and keep refusing them.
 
 If a submission reply is lost, zeroshot retries with the same submission key. If it still cannot
 confirm the result, check `zeroshot list --target NAME` or rerun with the reported

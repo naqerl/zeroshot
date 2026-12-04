@@ -99,6 +99,9 @@ impl NativeV2CandidateDelivery {
 #[derive(Clone, Copy)]
 enum CandidatePlacement {
     Capsule,
+    /// A single-tenant direct target executes the graph itself but keeps capsule containment and
+    /// hosted delivery authority. It may run instruction-free `script` nodes.
+    SingleTenant,
     Local(SessionBoundary),
 }
 
@@ -113,9 +116,16 @@ impl CandidatePlacement {
         matches!(self, Self::Local(_))
     }
 
+    /// Only placements that execute the graph on the operator's own machine run `script` nodes.
+    fn allows_scripts(self) -> bool {
+        matches!(self, Self::SingleTenant | Self::Local(_))
+    }
+
     fn session_boundary(self) -> SessionBoundary {
         match self {
-            Self::Capsule | Self::Local(SessionBoundary::Run) => SessionBoundary::Run,
+            Self::Capsule | Self::SingleTenant | Self::Local(SessionBoundary::Run) => {
+                SessionBoundary::Run
+            }
             Self::Local(SessionBoundary::Owner) => SessionBoundary::Owner,
         }
     }
@@ -172,6 +182,15 @@ pub(crate) fn build_hosted_native_v2_candidate(
     trusted: TrustedDeliveryCapabilities,
 ) -> Result<NativeNodeRunner, NativeV2CandidateError> {
     build_candidate(admitted, config, CandidatePlacement::Capsule, trusted)
+}
+
+/// Single-tenant direct target: contained harnesses and trusted delivery, plus `script` nodes.
+pub(crate) fn build_single_tenant_native_v2_candidate(
+    admitted: &AdmittedRun,
+    config: NativeV2CandidateConfig,
+    trusted: TrustedDeliveryCapabilities,
+) -> Result<NativeNodeRunner, NativeV2CandidateError> {
+    build_candidate(admitted, config, CandidatePlacement::SingleTenant, trusted)
 }
 
 /// Builds the same candidate with child processes running as the invoking local user.
@@ -258,7 +277,7 @@ fn build_candidate(
         .values()
         .any(|binding| matches!(binding, NodeRuntimeBinding::Script { .. }))
     {
-        if !placement.is_local() {
+        if !placement.allows_scripts() {
             return Err(NativeV2CandidateError::ScriptLocalOnly);
         }
         Some(script::ScriptAdapter::new(

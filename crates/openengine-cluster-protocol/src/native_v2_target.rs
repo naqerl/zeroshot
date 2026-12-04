@@ -697,6 +697,15 @@ where
 
 pub const GIT_TRANSPORT_KIND: &str = "openengine.git-transport/v1";
 
+pub const SCRIPT_BINDINGS_KIND: &str = "openengine.script-bindings/v1";
+
+/// Frozen at `{"kind": ...}`; instruction-free `script` nodes run only where this is advertised.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetScriptBindingsDiscovery {
+    pub kind: String,
+}
+
 /// Frozen at `{"kind": ...}`; generic source and credential envelopes require this marker.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -785,6 +794,8 @@ pub struct TargetDiscoveryExtensions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_transport: Option<TargetGitTransportDiscovery>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_bindings: Option<TargetScriptBindingsDiscovery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub comment_delivery: Option<TargetCommentDeliveryDiscovery>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_resolution: Option<TargetTaskResolutionDiscovery>,
@@ -845,6 +856,7 @@ impl TargetDiscoveryExtensions {
             && self.decision_models.is_none()
             && self.run_workspaces.is_none()
             && self.git_transport.is_none()
+            && self.script_bindings.is_none()
             && self.comment_delivery.is_none()
             && self.task_resolution.is_none()
     }
@@ -1004,6 +1016,15 @@ impl TargetDiscoveryDocument {
     pub fn with_git_transport(mut self) -> Self {
         self.extensions.git_transport = Some(TargetGitTransportDiscovery {
             kind: GIT_TRANSPORT_KIND.to_owned(),
+        });
+        self
+    }
+
+    /// Advertises that instruction-free `script` nodes run inside a single-tenant direct target.
+    #[must_use]
+    pub fn with_script_bindings(mut self) -> Self {
+        self.extensions.script_bindings = Some(TargetScriptBindingsDiscovery {
+            kind: SCRIPT_BINDINGS_KIND.to_owned(),
         });
         self
     }
