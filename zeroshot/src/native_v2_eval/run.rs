@@ -137,6 +137,9 @@ pub struct SampleSummary {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verdicts: Vec<Verdict>,
+    /// Weighted pass rate over this sample's own verdicts; absent when it has no verdicts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
 }
 
 /// Per-arm totals computed from the recorded verdicts.
@@ -149,7 +152,7 @@ pub struct ArmSummary {
     pub failed: u32,
     pub verdicts: u32,
     pub passed: u32,
-    /// Weighted pass rate over every declared criterion; absent when no verdict was recorded.
+    /// Mean of the arm's per-sample weighted pass rates; absent when no sample was scored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
 }
@@ -638,7 +641,12 @@ pub(crate) fn summary_from_evidence(
                 continue;
             };
             complete &= terminal(document, &evidence);
-            samples.push(sample_summary(&arm.id, sample, evidence));
+            samples.push(sample_summary(
+                &document.scoring.criteria,
+                &arm.id,
+                sample,
+                evidence,
+            ));
         }
     }
     Ok((samples, complete))
@@ -648,7 +656,12 @@ pub(crate) fn summary_from_evidence(
 ///
 /// This is the one reduction both a live pass and a regenerated aggregate use, so a resumed stamp
 /// reports the same numbers as the pass that recorded it.
-pub(crate) fn sample_summary(arm: &str, sample: u32, evidence: SampleEvidence) -> SampleSummary {
+pub(crate) fn sample_summary(
+    criteria: &[EvalCriterion],
+    arm: &str,
+    sample: u32,
+    evidence: SampleEvidence,
+) -> SampleSummary {
     let SampleEvidence {
         source,
         result,
@@ -671,6 +684,7 @@ pub(crate) fn sample_summary(arm: &str, sample: u32, evidence: SampleEvidence) -
             ));
         }
     }
+    let score = weighted_score(criteria, &verdicts.iter().collect::<Vec<_>>());
     SampleSummary {
         arm: arm.to_owned(),
         sample,
@@ -679,6 +693,7 @@ pub(crate) fn sample_summary(arm: &str, sample: u32, evidence: SampleEvidence) -
         status,
         reason,
         verdicts,
+        score,
     }
 }
 
@@ -882,6 +897,12 @@ pub(crate) fn summarize(
                 .flat_map(|sample| sample.verdicts.iter())
                 .collect::<Vec<_>>();
             let passed = verdicts.iter().filter(|verdict| verdict.pass).count();
+            let mut score_total = 0.0;
+            let mut scored = 0u32;
+            for score in recorded.iter().filter_map(|sample| sample.score) {
+                score_total += score;
+                scored = scored.saturating_add(1);
+            }
             ArmSummary {
                 id: arm.id.clone(),
                 samples: u32::try_from(recorded.len()).unwrap_or(u32::MAX),
@@ -889,7 +910,7 @@ pub(crate) fn summarize(
                 failed: u32::try_from(recorded.len().saturating_sub(succeeded)).unwrap_or(u32::MAX),
                 verdicts: u32::try_from(verdicts.len()).unwrap_or(u32::MAX),
                 passed: u32::try_from(passed).unwrap_or(u32::MAX),
-                score: weighted_score(&document.scoring.criteria, &verdicts),
+                score: (scored > 0).then(|| score_total / f64::from(scored)),
             }
         })
         .collect();

@@ -425,6 +425,63 @@ fn verdicts_reject_unknown_criteria_and_score_duplicates_at_most_once() {
     assert_eq!(weighted_score(criteria, &recorded), Some(0.0));
 }
 
+#[test]
+fn arm_score_averages_per_sample_scores_instead_of_pooling_verdicts() {
+    use super::run::{
+        JudgeResult, SampleEvidence, SampleResult, SampleStatus, Verdict, sample_summary, summarize,
+    };
+
+    let evaluation = document("alpha");
+    let criteria = &evaluation.scoring.criteria;
+    let source: super::config::ArmSource = serde_json::from_value(json!({
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }))
+    .unwrap();
+    let sample = |index: u32, pass: bool| {
+        sample_summary(
+            criteria,
+            "baseline",
+            index,
+            SampleEvidence {
+                source: source.clone(),
+                result: SampleResult {
+                    run_id: format!("run-{index}"),
+                    status: SampleStatus::Succeeded,
+                    output: Some(json!({"patch": "diff"})),
+                    reason: None,
+                },
+                judge: Some(JudgeResult {
+                    run_id: format!("judge-{index}"),
+                    status: SampleStatus::Succeeded,
+                    verdicts: vec![Verdict {
+                        id: "quality".to_owned(),
+                        pass,
+                        reason: "recorded".to_owned(),
+                    }],
+                    reason: None,
+                }),
+            },
+        )
+    };
+    let samples = vec![sample(0, true), sample(1, false)];
+    assert_eq!(samples[0].score, Some(1.0));
+    assert_eq!(samples[1].score, Some(0.0));
+
+    let summary = summarize(&evaluation, "stamp", "prod", samples);
+    let baseline = summary
+        .arms
+        .iter()
+        .find(|arm| arm.id == "baseline")
+        .expect("baseline arm");
+    assert_eq!(
+        baseline.score,
+        Some(0.5),
+        "two samples, one pass and one fail, are averaged as 0.5"
+    );
+    assert_eq!(baseline.verdicts, 2);
+    assert_eq!(baseline.passed, 1);
+}
+
 fn git(workspace: &std::path::Path, arguments: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .current_dir(workspace)
