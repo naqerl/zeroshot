@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use openengine_cluster_protocol::{
-    EnvironmentVariableName, RuntimeEnvironment, SharedPath, SharedPathScope,
+    EnvironmentVariableName, RuntimeEnvironment, SharedPath, SharedPathAdmission, SharedPathScope,
     TargetSharedPathsDiscovery,
 };
+use openengine_cluster_testkit::assertions::AssertValue;
 
 use super::*;
 use crate::native_v2_cli::RunCommand;
@@ -184,5 +185,124 @@ fn unknown_cold_node_is_refused() {
             &mut runtime
         )
         .is_err()
+    );
+}
+
+fn retained_submission() -> crate::native_v2_contract::RunSubmission {
+    serde_json::from_value(serde_json::json!({
+        "title": "resume cache reconciliation",
+        "graph": crate::native_v2_candidate::test_support::full_graph(vec![
+            crate::native_v2_candidate::test_support::success_node()
+        ]),
+        "initialInput": null,
+        "runtime": {"harness": "codex", "provider": "openai", "nodes": {}},
+        "submissionKey": "resume-cache"
+    }))
+    .assert_value()
+}
+
+fn old_cache_variables() -> BTreeMap<EnvironmentVariableName, String> {
+    BTreeMap::from([
+        (
+            name("CARGO_TARGET_DIR"),
+            "/old/repository/cargo-target".to_owned(),
+        ),
+        (name("GOCACHE"), "/old/repository/go-build".to_owned()),
+        (
+            name("npm_config_cache"),
+            "/old/repository/npm-cache".to_owned(),
+        ),
+    ])
+}
+
+#[test]
+fn runtime_replacement_reconciles_the_predecessor_admission() {
+    let mut submission = retained_submission();
+    let old_admission = SharedPathAdmission::shared(
+        "/old/repository",
+        [
+            name("CARGO_TARGET_DIR"),
+            name("GOCACHE"),
+            name("npm_config_cache"),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    *submission.runtime.shared_path_mut() = Some(old_admission.clone());
+    submission.environment = Some(RuntimeEnvironment {
+        variables: old_cache_variables(),
+        ..RuntimeEnvironment::default()
+    });
+    // A uniform/exact replacement does not carry sharedPath metadata.
+    *submission.runtime.shared_path_mut() = None;
+
+    reconcile_resume(
+        &mut submission,
+        Some("/new/repository"),
+        Some(&old_admission),
+    )
+    .expect("reconcile");
+
+    let variables = &submission
+        .environment
+        .as_ref()
+        .expect("environment")
+        .variables;
+    assert_eq!(
+        variables.get(&name("CARGO_TARGET_DIR")).map(String::as_str),
+        Some("/new/repository/cargo-target")
+    );
+    assert_eq!(
+        variables.get(&name("GOCACHE")).map(String::as_str),
+        Some("/new/repository/go-build")
+    );
+    assert_eq!(
+        variables.get(&name("npm_config_cache")).map(String::as_str),
+        Some("/new/repository/npm-cache")
+    );
+    assert_eq!(
+        submission
+            .runtime
+            .shared_path()
+            .and_then(|admission| admission.root.as_deref()),
+        Some("/new/repository")
+    );
+}
+
+#[test]
+fn unavailable_root_after_replacement_removes_the_old_export() {
+    let mut submission = retained_submission();
+    let old_admission = SharedPathAdmission::shared(
+        "/old/repository",
+        [
+            name("CARGO_TARGET_DIR"),
+            name("GOCACHE"),
+            name("npm_config_cache"),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    submission.environment = Some(RuntimeEnvironment {
+        variables: old_cache_variables(),
+        ..RuntimeEnvironment::default()
+    });
+    *submission.runtime.shared_path_mut() = None;
+
+    reconcile_resume(&mut submission, None, Some(&old_admission)).expect("reconcile");
+
+    let variables = &submission
+        .environment
+        .as_ref()
+        .expect("environment")
+        .variables;
+    for field in ["CARGO_TARGET_DIR", "GOCACHE", "npm_config_cache"] {
+        assert!(!variables.contains_key(&name(field)), "{field}");
+    }
+    assert_eq!(
+        submission
+            .runtime
+            .shared_path()
+            .and_then(|admission| admission.reason.as_deref()),
+        Some("unavailable")
     );
 }

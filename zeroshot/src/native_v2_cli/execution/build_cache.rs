@@ -127,12 +127,18 @@ fn path_is_within(path: &Path, parent: &Path) -> bool {
 }
 
 /// Reconcile a retained submission with the reference host's current durable root. A moved or
-/// unavailable root must not leave client-authored variables exported in the successor.
+/// unavailable root must not leave client-authored variables exported in the successor. The
+/// predecessor's admission is passed separately because a `--runtime` replacement may not carry
+/// the cache metadata even though its environment still contains the predecessor's variables.
 pub(crate) fn reconcile_resume(
     submission: &mut crate::native_v2_contract::RunSubmission,
     advertised_root: Option<&str>,
+    previous: Option<&SharedPathAdmission>,
 ) -> Result<(), NativeV2CliError> {
-    let Some(admission) = submission.runtime.shared_path().cloned() else {
+    let old = previous
+        .cloned()
+        .or_else(|| submission.runtime.shared_path().cloned());
+    let Some(admission) = old else {
         return Ok(());
     };
     let Some(old_root) = admission.root.as_deref() else {

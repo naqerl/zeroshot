@@ -1631,6 +1631,15 @@ Options:
 
           Without this flag the target uses its own stored GitHub connection, and a GH_TOKEN in this shell is not sent. Fails when GH_TOKEN is unset.
 
+      --build-cache <MODE>
+          Point cargo, go and npm at the target's durable repository path
+
+          [default: shared]
+          [possible values: shared, cold]
+
+      --cold-node <NAME>
+          Launch this node without the shared-path variables. Repeatable
+
       --delivery <MODE>
           Template delivery mode. Defaults to pull_request for software-change, comment for issue-review, pr-review and code-review, otherwise none
 

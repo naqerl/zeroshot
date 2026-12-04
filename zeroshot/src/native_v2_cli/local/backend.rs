@@ -613,6 +613,7 @@ impl LocalCliBackend {
             .map_err(|error| NativeV2CliError::Usage(error.to_string()))?;
         let mut native_environment =
             native_forge::capture_native_environment(&self.current_directory)?;
+        let previous_shared_path = recovery.submission.runtime.shared_path().cloned();
         let mut submission = recovery.submission.clone();
         if let Some(runtime) = &params.runtime {
             submission.runtime = admit_resume_runtime(
@@ -639,6 +640,7 @@ impl LocalCliBackend {
         crate::native_v2_cli::execution::build_cache::reconcile_resume(
             &mut submission,
             local_root.as_deref(),
+            previous_shared_path.as_ref(),
         )?;
         let store = LocalConnectionStore::new(self.state_root.clone());
         let mut connections = params.connections.clone();
