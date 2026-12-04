@@ -589,8 +589,19 @@ fn build_local_candidate_config(
         workspace: workspace.to_owned(),
         delivery,
     };
+    let live = crate::native_v2_request::has_live_file_answers(&admitted.graph.root);
+    let roots = if let Some(state) = storage.parent().and_then(Path::parent) {
+        crate::native_v2_cli::files::run_input_files(state, live)
+            .map_err(|_| LocalCompositionError::Storage)?
+            .map(|files| files.file_input_authority_roots(&delivery_run_id))
+            .transpose()
+            .map_err(|_| LocalCompositionError::Storage)?
+    } else {
+        None
+    };
     if owner_scoped {
         build_local_owner_native_v2_candidate(admitted, config, native_environment.clone())
+            .map(|runner| runner.with_file_inputs(roots.unwrap_or_default()))
             .map_err(Into::into)
     } else {
         build_local_native_v2_candidate_with_authority(
@@ -605,6 +616,7 @@ fn build_local_candidate_config(
                 local_git_environment: Some(native_environment.clone()),
             },
         )
+        .map(|runner| runner.with_file_inputs(roots.unwrap_or_default()))
         .map_err(Into::into)
     }
 }

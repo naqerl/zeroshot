@@ -245,7 +245,14 @@ impl ClusterBackend for NativeV2PlatformController {
             .rev()
             .filter(|id| params.part_id.is_none() || *id == selected)
         {
-            match self.inbox_part(id, family.successor(id).cloned()).await {
+            match self
+                .inbox_part(
+                    id,
+                    family.successor(id).map(|next| (next, family.current())),
+                    params.request_id.as_ref(),
+                )
+                .await
+            {
                 Ok(mut request) => {
                     request.run_id = family.root().clone();
                     return Ok(request);
@@ -341,9 +348,19 @@ impl ClusterBackend for NativeV2PlatformController {
         _context: &ConnectionContext,
         params: RunResumeParams,
     ) -> Result<RunResumeResult, BackendError> {
-        let (family, run_id) = self
+        let (family, run_id) = match self
             .current_target(&params.run_id, Some(&params.part_id))
-            .await?;
+            .await
+        {
+            Ok(target) => target,
+            Err(error) => {
+                if error.code != openengine_cluster_protocol::RUN_CONFLICT {
+                    self.release_answer_uploads(&params.part_id, params.from.as_ref())
+                        .await;
+                }
+                return Err(error);
+            }
+        };
         let mut result = self
             .resume(RunResumeParams { run_id, ..params })
             .await
@@ -422,7 +439,7 @@ impl RunSubscriptionSource<RunAttachEventNotification> for AttachSource {
     }
 }
 
-fn platform_backend_error(error: NativeV2PlatformError) -> BackendError {
+pub(crate) fn platform_backend_error(error: NativeV2PlatformError) -> BackendError {
     match error {
         NativeV2PlatformError::Ledger(
             error @ RunLedgerError::AdmittedRunTooLarge {
@@ -469,6 +486,13 @@ fn platform_backend_error(error: NativeV2PlatformError) -> BackendError {
                 Some(serde_json::json!({ "runId": existing_run_id })),
             )
         }
+        NativeV2PlatformError::NeedsContinuation => BackendError::application(
+            openengine_cluster_protocol::RUN_CONFLICT,
+            error.to_string(),
+            Some(
+                serde_json::json!({"reason": openengine_cluster_protocol::SUSPENDED_CONTINUATION_REQUIRED}),
+            ),
+        ),
         NativeV2PlatformError::StalePart(current) => BackendError::application(
             openengine_cluster_protocol::RUN_CONFLICT,
             format!(

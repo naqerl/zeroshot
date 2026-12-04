@@ -1,4 +1,5 @@
 import type { EnvironmentDefinition } from './environment-store';
+import type { PublishedFiles } from './file-workflows';
 import type { FailureContext } from './failure-context';
 import {
   executionIdentity as identity,
@@ -71,7 +72,7 @@ export type RunDetail = Omit<RunSummary, 'cursor' | 'terminal'> & {
   projectionVersion: 1;
   cursor: string;
   terminal?: RunTerminal | null;
-  metadata?: { deliveryReceipt?: unknown; tokenUsage?: unknown };
+  metadata?: { deliveryReceipt?: unknown; tokenUsage?: unknown; artifacts?: PublishedFiles };
   graph: Document['graph'];
   runtime: Document['runtime'];
   environment?: EnvironmentDefinition;
@@ -107,6 +108,7 @@ export type HistoryEvent = {
   recordedAt?: number;
   event: {
     kind: string;
+    node?: string;
     reference?: Reference;
     occurrence?: { node: string; mapIndices: number[] };
     attempt?: number;
@@ -329,6 +331,7 @@ export const stateLabel = (state: NodeState) =>
   })[state];
 export function eventNode(event: HistoryEvent['event']): string | undefined {
   return (
+    event.node ??
     event.reference?.node ??
     event.completion?.reference.node ??
     priorExecution(event)?.occurrence.node ??
@@ -372,6 +375,7 @@ export function eventLabel(event: HistoryEvent['event']): string {
       const signals = Object.values(outcome?.signals ?? {});
       return `${humanize(node ?? 'Node')} · ${signals.length ? signals.join(', ') : 'completed'}`;
     }
+    case 'branch_parked':
     case 'wait_deferred':
     case 'request_deferred':
       return `${humanize(node ?? 'Wait')} suspended`;
@@ -739,6 +743,9 @@ function readHistoryEvent(
     invocation.reason = event.reason;
     // The question this execution asked is recorded right after its deferral.
     if (event.kind === 'request_deferred') projection.asking = invocation;
+    if (event.kind === 'execution_voided') settleImported(invocation, projection);
+  } else if (event.kind === 'branch_parked') {
+    parkInvocation(projection, event);
   } else if (event.kind === 'safe_log') {
     const log = {
       index,
@@ -752,6 +759,16 @@ function readHistoryEvent(
     const invocation = byId.get(identity(event.execution));
     if (invocation) invocation.usage = accumulateUsage(invocation.usage, event.usage);
   }
+}
+
+/** A parked execution can still receive a completion or cancellation in this part. */
+function parkInvocation(projection: HistoryProjection, event: HistoryEvent['event']) {
+  if (event.execution == null) return;
+  const invocation = projection.byId.get(identity(event.execution));
+  if (!invocation || invocation.node !== event.node) return;
+  invocation.state = 'suspended';
+  delete invocation.end;
+  delete invocation.endedAt;
 }
 
 /** The still-open execution a settling event names, when its reference matches how it started. */
@@ -825,9 +842,10 @@ function linkOriginal(work: Invocation, projection: HistoryProjection, execution
 
 function settleImported(work: Invocation, projection: HistoryProjection) {
   const original = projection.origins.get(work);
-  if (original?.state === 'suspended' && work.outcome) {
+  if (original?.state === 'suspended' && (work.outcome || work.state === 'skipped')) {
     original.state = work.state;
     original.outcome = work.outcome;
+    original.reason = work.reason;
     original.end = work.end;
     original.endedAt = work.endedAt;
   }

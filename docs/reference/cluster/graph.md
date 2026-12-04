@@ -42,6 +42,12 @@ object declares peer communication permissions; omission or `{}` grants none.
 | `succeed`  | Declared output type and structured state-to-output bindings                                                                                               |
 | `fail`     | One reason label. Runtime labels such as `unhandled` are reserved.                                                                                         |
 
+Waiting and asking are verifiers with host-run workers, not separate kinds:
+`builtin.request.wait@1` pauses until a time or for a duration
+([Wait until a time](../../guides/wait.md)), and `builtin.request.ask@1` suspends for a person's
+answer ([Ask a person](../../guides/ask-a-person.md)). Both are refused below `par` or `map`. For
+every building block in one place, see [What a graph is made of](../../concepts/graphs.md).
+
 Parallel joins are `all`, `any`, `quorum { count }`, or `first { when }`. The closed worker error
 channel is `timeout`, `crash`, `malformed`, and `refusal`. Choice reachability/exhaustiveness, loop
 exit satisfiability, selector typing, dominance, promotion safety, and structural folds are
@@ -103,17 +109,16 @@ nor another node attempt. Active Memory skips its postmortem, with an explanatio
 when the selected source node's final outcome is an authentication or model rejection, including
 restored checkpoint prerequisites.
 
-Classification uses each harness's native signals, without a Zeroshot model catalog or matching
-human-readable error wording:
+Each harness supplies the signals used to classify credential and model errors.
 
-| Harness  | Rejected credential                                                                                                                         | Model not accepted                                                                                                                                                                                 |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude   | `authentication_failed` on `system/api_retry` or an assistant error, or numeric `api_error_status: 401`, followed by a failed result        | A failed result with the native stderr marker `[claude-code:unrecognized_model]` and its JSON `model` field. A successful result keeps its answer despite this warning.                            |
-| Codex    | No distinct signal in exec JSON: `error` and `turn.failed.error` expose only `message`; remains `crash`/`declared_failure`.                 | Same message-only exec error; remains `crash`/`declared_failure`.                                                                                                                                  |
-| Copilot  | `session.error.data.errorType: authentication`, including the equivalent request-correlated RPC error data                                  | Generic `query` errors do not distinguish model rejection; remains `crash`/`declared_failure` when no specific signal is available.                                                                |
-| Pi       | Failed assistant messages expose `stopReason` and `errorMessage`, without a credential rejection class; remains `crash`/`declared_failure`. | Native model selection and failed assistant messages provide no distinct model rejection class; remains `crash`/`declared_failure`.                                                                |
-| OpenCode | Native `ProviderAuthError`, or `APIError.data.statusCode: 401`                                                                              | Native `ProviderModelNotFoundError`, or `APIError.data.responseBody` containing JSON `error.code: model_not_found`. A bare 404 or a message-only startup error remains `crash`/`declared_failure`. |
-| Hermes   | Failed native result `failure_reason: auth` or `auth_permanent`                                                                             | Failed native result `failure_reason: model_not_found` or `model_entitlement`. Older native results without `failure_reason` remain `crash`/`declared_failure` for either case.                    |
+| Harness  | Rejected credential                                                                                                                         | Model not accepted                                                                                                                                                              |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude   | `authentication_failed` on `system/api_retry` or an assistant error, or numeric `api_error_status: 401`, followed by a failed result        | A failed result with the native stderr marker `[claude-code:unrecognized_model]` and its JSON `model` field. A successful result keeps its answer despite this warning.         |
+| Codex    | No distinct signal in exec JSON: `error` and `turn.failed.error` expose only `message`; remains `crash`/`declared_failure`.                 | Same message-only exec error; remains `crash`/`declared_failure`.                                                                                                               |
+| Copilot  | `session.error.data.errorType: authentication`, including the equivalent request-correlated RPC error data                                  | Generic `query` errors do not distinguish model rejection; remains `crash`/`declared_failure` when no specific signal is available.                                             |
+| Pi       | Failed assistant messages expose `stopReason` and `errorMessage`, without a credential rejection class; remains `crash`/`declared_failure`. | Native model selection and failed assistant messages provide no distinct model rejection class; remains `crash`/`declared_failure`.                                             |
+| OpenCode | Native `provider.auth` or status 401                                                                                                        | Native `provider.no-route` with the `Model unavailable:` prefix, or `provider.invalid-request` with status 404 and JSON response code `model_not_found`.                        |
+| Hermes   | Failed native result `failure_reason: auth` or `auth_permanent`                                                                             | Failed native result `failure_reason: model_not_found` or `model_entitlement`. Older native results without `failure_reason` remain `crash`/`declared_failure` for either case. |
 
 These mappings apply locally and through hosted capsule transport. A cut or malformed provider
 response stream remains `crash`/`declared_failure` and retains the harness's existing continuation
@@ -269,7 +274,10 @@ never satisfies a required target field. Extra source fields are allowed. The re
 deterministic, side-effect free, and never delegates to general JSON Schema evaluation.
 
 A `filepath` is a nonempty string naming an existing regular file or folder inside the execution
-workspace. Worker and verifier responses validate these paths, including nested fields, through
+workspace or its host-accepted run input location. Submission and request-answer filepath fields
+also accept authorized target selections or private upload handles; admission replaces them with
+run-owned paths. See [file inputs](../target-files.md#run-inputs-and-file-answers).
+Worker and verifier responses validate these paths, including nested fields, through
 the ordinary response correction flow. It has no MIME constraint and is distinct from `string`;
 an ordinary string never triggers filesystem access. Validation alone publishes nothing.
 

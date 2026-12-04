@@ -18,7 +18,7 @@ async fn fixture(storage: Option<Arc<dyn HostedWorkspaceStorage>>) -> CheckoutFi
     fixture
 }
 
-fn rebuild(fixture: &mut CheckoutFixture) {
+pub(super) fn rebuild(fixture: &mut CheckoutFixture) {
     fixture.allocator =
         ProductionCapsuleAllocator::new(fixture.config.clone(), fixture.diagnostics.clone())
             .assert_value()
@@ -26,6 +26,17 @@ fn rebuild(fixture: &mut CheckoutFixture) {
                 fixture._repository.remote.clone(),
                 portable_filesystem,
             );
+}
+
+fn freeze_workspace(files: &WorkspaceFiles, fixture: &CheckoutFixture) {
+    files
+        .freeze(FreezeWorkspace {
+            run_id: &fixture.run_id,
+            submission_key: &IdempotencyKey::new("workspace-admission").assert_value(),
+            workspace: fixture.admitted.workspace.as_ref().unwrap(),
+            local_root: None,
+        })
+        .assert_value();
 }
 
 fn upload(files: &WorkspaceFiles, selection: &FileSelection, source: &Path, operation: &str) {
@@ -64,8 +75,10 @@ async fn root_direct_workspace_startup_observes_seeds_before_selected_checkpoint
 
 async fn exercise_workspace_recovery(startup: bool, exit: RunRuntimeExit) {
     let mut fixture = fixture(None).await;
-    let files = crate::native_v2_cli::files::workspace_files(&fixture.root.child("library-state"))
-        .assert_value();
+    let mut files =
+        crate::native_v2_cli::files::workspace_files(&fixture.root.child("library-state"))
+            .assert_value();
+    files.directory = fixture.config.storage_root.join("workspace-inputs");
     let source = fixture.root.child("source-folder");
     fs::create_dir_all(source.join("empty")).assert_value();
     fs::write(source.join("data"), b"original seed").assert_value();
@@ -84,17 +97,21 @@ async fn exercise_workspace_recovery(startup: bool, exit: RunRuntimeExit) {
         .unwrap()
         .seeds
         .push(selection.clone());
-    files
-        .freeze(FreezeWorkspace {
+    freeze_workspace(&files, &fixture);
+    let frozen = files
+        .freeze_file_inputs(crate::native_v2_files::inputs::InputAdmission {
             run_id: &fixture.run_id,
-            submission_key: &IdempotencyKey::new("workspace-admission").assert_value(),
-            workspace: fixture.admitted.workspace.as_ref().unwrap(),
-            local_root: None,
+            owner: &fixture.run_id,
+            key: &IdempotencyKey::new("explicit-input").assert_value(),
+            schema: &openengine_cluster_protocol::PayloadType::Filepath,
+            value: &json!(source.join("data")),
+            local_root: Some(&source),
         })
         .assert_value();
+    let input = PathBuf::from(frozen.value.as_str().unwrap());
     fixture.admitted.environment = Some(
         serde_json::from_value(if startup {
-            json!({"startup":"test ! -d .git; test -d nested/empty; pwd > startup-path"})
+            json!({"startup":"test ! -d .git; test -d nested/empty; test -n \"$ZEROSHOT_INPUTS\"; find \"$ZEROSHOT_INPUTS\" -type f -exec cat {} \\; > explicit-input.txt; pwd > startup-path"})
         } else {
             json!({})
         })
@@ -135,12 +152,21 @@ async fn exercise_workspace_recovery(startup: bool, exit: RunRuntimeExit) {
         );
     }
     assert!(!workspace.join(".git").exists());
+    assert_eq!(fs::read(&input).assert_value(), b"original seed");
+    if startup {
+        assert_eq!(
+            fs::read(workspace.join("explicit-input.txt")).assert_value(),
+            b"original seed"
+        );
+    }
+    fs::write(&input, b"selected explicit input").assert_value();
     fs::write(workspace.join("nested/data"), b"checkpoint edit").assert_value();
     capture_checkpoint(&capsule).await;
     let selected = fixture.checkpoints(&fixture.run_id).await.checkpoints[0]
         .checkpoint_id
         .clone();
     fs::write(workspace.join("nested/data"), b"later run edit").assert_value();
+    fs::write(&input, b"later explicit edit").assert_value();
     fs::write(source.join("data"), b"new library bytes").assert_value();
     upload(&files, &selection, &source, "replacement");
     fs::remove_dir_all(&source).assert_value();
@@ -150,6 +176,17 @@ async fn exercise_workspace_recovery(startup: bool, exit: RunRuntimeExit) {
         .destroy_or_confirm_absent(RunRuntimeExit::Failed)
         .await
         .assert_value();
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(input.parent().unwrap()).assert_value();
+        assert_eq!(
+            metadata.uid(),
+            0,
+            "retained input roots return to the controller"
+        );
+        assert_eq!(metadata.mode() & 0o777, 0o700);
+    }
     rebuild(&mut fixture);
     let successor = RunId::new("workspace-successor");
     let restored = fixture
@@ -169,6 +206,7 @@ async fn exercise_workspace_recovery(startup: bool, exit: RunRuntimeExit) {
         b"checkpoint edit"
     );
     assert!(!workspace.join(".git").exists());
+    assert_eq!(fs::read(&input).assert_value(), b"selected explicit input");
     assert_eq!(
         fs::read(fixture.root.child("git-script.attempts")).assert_value(),
         b""
@@ -178,6 +216,10 @@ async fn exercise_workspace_recovery(startup: bool, exit: RunRuntimeExit) {
         .destroy_or_confirm_absent(exit)
         .await
         .assert_value();
+    assert!(
+        !input.exists(),
+        "final recovery closure releases explicit inputs"
+    );
     let destination = fixture.root.child("released-input-probe");
     fs::create_dir(&destination).assert_value();
     assert!(files.materialize(&fixture.run_id, &destination).is_err());
@@ -231,14 +273,30 @@ impl HostedWorkspaceStorage for SourceFreeStorage {
             ),
             execution_seed: vec![],
             request_continuation: None,
-            delivery_run_id: None,
+            delivery_run_id: Some(RunId::new("logical-delivery-owner")),
         })
     }
 }
 
 #[tokio::test]
-async fn hosted_workspace_adapter_and_empty_environment_need_no_source() {
+async fn hosted_file_inputs_follow_the_physical_capsule_with_a_restored_delivery_identity() {
     let mut fixture = fixture(Some(Arc::new(SourceFreeStorage))).await;
+    let files =
+        crate::native_v2_cli::files::workspace_files(&fixture.root.child("library")).assert_value();
+    freeze_workspace(&files, &fixture);
+    let source = fixture.root.write("input-file", "accepted file");
+    let value = json!(source);
+    let accepted = files
+        .freeze_file_inputs(crate::native_v2_files::inputs::InputAdmission {
+            run_id: &fixture.run_id,
+            owner: &fixture.run_id,
+            key: &IdempotencyKey::new("initial").assert_value(),
+            schema: &openengine_cluster_protocol::PayloadType::Filepath,
+            value: &value,
+            local_root: Some(fixture.root.path()),
+        })
+        .assert_value();
+    Arc::make_mut(&mut fixture.config).workspace_files = Some(files.clone());
     fixture.admitted.runtime.workspace_checkpoints = false;
     fixture.admitted.environment = Some(serde_json::from_value(json!({})).assert_value());
     Arc::make_mut(&mut fixture.config).workspace_checkpoint_opt_out = true;
@@ -266,6 +324,21 @@ async fn hosted_workspace_adapter_and_empty_environment_need_no_source() {
         fs::read(fixture.root.child("git-script.attempts")).assert_value(),
         b""
     );
+    assert_eq!(
+        fs::read(accepted.value.as_str().unwrap()).unwrap(),
+        b"accepted file"
+    );
+    check_refused_live_file(&fixture, capsule.cleanup.as_ref(), &value).await;
+    assert_eq!(
+        fs::read(accepted.value.as_str().unwrap()).unwrap(),
+        b"accepted file"
+    );
+    assert!(
+        files
+            .file_input_roots(&RunId::new("logical-delivery-owner"))
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         fixture
             .checkpoints(&fixture.run_id)
@@ -278,4 +351,57 @@ async fn hosted_workspace_adapter_and_empty_environment_need_no_source() {
         .destroy_or_confirm_absent(RunRuntimeExit::Completed)
         .await
         .assert_value();
+}
+
+async fn check_refused_live_file(
+    fixture: &CheckoutFixture,
+    cleanup: &dyn crate::native_v2_platform::CapsuleCleanup,
+    value: &serde_json::Value,
+) {
+    let live = fixture
+        .allocator
+        .accept_answer_files(crate::native_v2_files::inputs::InputAdmission {
+            run_id: &RunId::new("live-answer"),
+            owner: &fixture.run_id,
+            key: &IdempotencyKey::new("live-key").assert_value(),
+            schema: &openengine_cluster_protocol::PayloadType::Filepath,
+            value,
+            local_root: Some(fixture.root.path()),
+        })
+        .await
+        .assert_value();
+    let roots = fixture
+        .allocator
+        .materialize_answer_files(&fixture.run_id)
+        .await
+        .assert_value();
+    let live_path = Path::new(live.value.as_str().unwrap());
+    assert!(roots.iter().any(|root| live_path.starts_with(root)));
+    assert_eq!(fs::read(live_path).unwrap(), b"accepted file");
+    let live_root = live_path.parent().unwrap();
+    let moved = fixture.root.child("missing-live-answer");
+    fs::rename(live_root, &moved).unwrap();
+    assert!(
+        fixture
+            .allocator
+            .materialize_answer_files(&fixture.run_id)
+            .await
+            .is_err()
+    );
+    fixture
+        .allocator
+        .release_live_answer(&fixture.run_id, live.claim.as_ref().unwrap())
+        .await;
+    assert!(
+        cleanup
+            .destroy_or_confirm_absent(RunRuntimeExit::Completed)
+            .await
+            .is_err()
+    );
+    fs::rename(moved, live_root).unwrap();
+    fixture
+        .allocator
+        .release_live_answer(&fixture.run_id, live.claim.as_ref().unwrap())
+        .await;
+    assert!(!live_path.exists());
 }

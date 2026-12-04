@@ -110,6 +110,12 @@ impl AllocatedCapsule {
     }
 }
 
+/// Existing workspace checkpoint authority held exclusively for the recovery handoff.
+pub struct RecoveredBranchCheckpoints {
+    pub checkpoints: Arc<dyn crate::native_v2_supervisor::checkpoints::RunCheckpointStore>,
+    pub workspace_claim: Option<Box<dyn ExclusiveControllerClaim>>,
+}
+
 /// Host-confirmed committed files and the existing checkpoint authority for startup replay.
 /// No provider session, source checkout or replacement capsule is allocated.
 pub struct RecoveredFilePublication {
@@ -214,6 +220,54 @@ pub trait CapsuleAllocator: Send + Sync {
         false
     }
 
+    /// Freeze explicit answer file selections under the already serialized winner transaction.
+    async fn accept_answer_files(
+        &self,
+        request: crate::native_v2_files::inputs::InputAdmission<'_>,
+    ) -> Result<crate::native_v2_files::inputs::FrozenFileInputs, String> {
+        let mut value = request.value.clone();
+        crate::native_v2_files::inputs::visit(request.schema, &mut value, "", &mut |_, _| {
+            Err("host does not enable file inputs".to_owned())
+        })?;
+        Ok(crate::native_v2_files::inputs::FrozenFileInputs {
+            run_id: request.run_id.clone(),
+            value,
+            claim: None,
+        })
+    }
+
+    /// Make frozen answer inputs available to a branch continuing in its current workspace.
+    async fn materialize_answer_files(
+        &self,
+        _run_id: &RunId,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
+        Err("host does not support live file answers".into())
+    }
+
+    /// Reclaim private upload handles after acceptance or refusal; accepted bytes have own pins.
+    async fn release_answer_uploads(
+        &self,
+        _schema: &openengine_cluster_protocol::PayloadType,
+        _value: &serde_json::Value,
+    ) {
+    }
+
+    /// Confirmed refusal before successor admission releases only that attempt's private pins.
+    async fn release_unadmitted_answer(
+        &self,
+        _claim: &crate::native_v2_files::inputs::FileInputClaim,
+    ) {
+    }
+
+    /// A refused same-part answer may already have transferred its input root to a live writer.
+    async fn release_live_answer(
+        &self,
+        _part: &RunId,
+        claim: &crate::native_v2_files::inputs::FileInputClaim,
+    ) {
+        self.release_unadmitted_answer(claim).await;
+    }
+
     /// None refuses suspension and wait plans; hosts with remote storage explicitly opt in.
     fn suspension_policy(&self) -> Option<crate::native_v2_wait::WaitPolicy> {
         None
@@ -248,6 +302,15 @@ pub trait CapsuleAllocator: Send + Sync {
         run_id: &RunId,
         exit: RunRuntimeExit,
     ) -> Result<CapsuleDestroyed, CapsuleCleanupUnavailable>;
+
+    /// Reopen the workspace of an exclusively claimed, provably parked run without
+    /// launching workers. The caller keeps the workspace claim through durable suspension.
+    async fn recover_parked_checkpoints(
+        &self,
+        _stored: &crate::v2_run_ledger::StoredRun,
+    ) -> Result<Option<RecoveredBranchCheckpoints>, CapsuleAllocationUnavailable> {
+        Ok(None)
+    }
 
     /// Recover only an already committed logical breakpoint, without recapturing current bytes.
     async fn recover_file_publication(

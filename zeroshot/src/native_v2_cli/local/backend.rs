@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "backend/file_inputs.rs"]
+mod file_inputs;
 use crate::native_v2_cli::RunSelector;
 use crate::native_v2_contract::RuntimePlan;
 use std::collections::BTreeMap;
@@ -165,28 +168,6 @@ async fn admit_resume_runtime(
 }
 
 impl LocalCliBackend {
-    pub async fn protected_file_runs(
-        &self,
-    ) -> Result<std::collections::BTreeSet<RunId>, NativeV2CliError> {
-        let mut protected = std::collections::BTreeSet::new();
-        let mut superseded = crate::native_v2_observability::lineage::SupersededParts::default();
-        for run in self.list_local().await?.runs {
-            let retained = match run.status {
-                openengine_cluster_protocol::RunStatus::Finished { .. } => false,
-                openengine_cluster_protocol::RunStatus::Suspended { .. } => {
-                    !superseded
-                        .contains(&run.run_id, self.lineage(&run.run_id))
-                        .await?
-                }
-                _ => true,
-            };
-            if retained {
-                protected.insert(run.run_id);
-            }
-        }
-        Ok(protected)
-    }
-
     pub async fn cleanup_checkpoints(
         &self,
         all: bool,
@@ -337,8 +318,21 @@ impl LocalCliBackend {
                 "local runs keep the default delivery commit identity and credit no co-author",
             ));
         }
-        // The shared lock serializes the claim. The claim alone then excludes other resumes of
-        // this run while its successor is prepared, so a forge request never holds that lock.
+        // A concurrent addressed answer can follow an earlier answer's successor. Wait for
+        // its claim outside the global submission lock so that launcher can publish the handoff.
+        let addressed = params
+            .from
+            .as_ref()
+            .and_then(RunResumeFrom::request_id)
+            .is_some();
+        let answer_claim = if addressed {
+            Some(
+                self.claim_recovery_workspace_within(&params.run_id, false, self.ready_timeout)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let (recovery, _claim) = {
             let _submission_lock = self.acquire_submission_lock().await?;
             self.reconcile_local_resume_claim(&params.run_id, self.ready_timeout)
@@ -348,36 +342,33 @@ impl LocalCliBackend {
                 .status_local(RunStatusParams::new(params.run_id.clone()))
                 .await?;
             if let Some(successor) = &status.workspace_recovery.successor_run_id {
-                return Err(invalid_request(format!(
-                    "run already has successor {}",
-                    successor.as_str()
-                )));
+                return Err(if addressed {
+                    crate::native_v2_cli::execution::stale_part(successor)
+                } else {
+                    invalid_request(format!("run already has successor {}", successor.as_str()))
+                });
             }
             reject_suspended_selection(
                 &status.status,
                 params.from.as_ref(),
                 discard_workspace_changes,
             )?;
+            let recoverable = status.workspace_recovery.recoverable
+                || file_inputs::request_can_resume(&status.status, params.from.as_ref());
             let recovery = self
-                .claimable_recovery_document(
-                    &status,
-                    status.workspace_recovery.recoverable
-                        || matches!(
-                            (&status.status, &params.from),
-                            (
-                                openengine_cluster_protocol::RunStatus::Suspended {
-                                    suspension:
-                                        openengine_cluster_protocol::RunSuspension::Request { .. },
-                                    ..
-                                },
-                                Some(RunResumeFrom::Answer { .. } | RunResumeFrom::Expiry {})
-                            )
-                        ),
-                )
+                .claimable_recovery_document(&status, recoverable)
                 .await?;
-            let claim = self
-                .claim_recovery_workspace_within(&params.run_id, false, RECOVERY_CLAIM_HANDOFF)
-                .await?;
+            let claim = match answer_claim {
+                Some(claim) => claim,
+                None => {
+                    self.claim_recovery_workspace_within(
+                        &params.run_id,
+                        false,
+                        RECOVERY_CLAIM_HANDOFF,
+                    )
+                    .await?
+                }
+            };
             if params.runtime.is_none() {
                 self.retain_predecessor_delivery(&params.run_id, &recovery)
                     .await?;
@@ -525,42 +516,10 @@ impl LocalCliBackend {
                     .to_owned(),
             ));
         }
-        let request_resolution = if matches!(
-            params.from,
-            Some(RunResumeFrom::Answer { .. } | RunResumeFrom::Expiry {})
-        ) {
-            let (paths, _directory) = self.recorded_storage(&params.run_id)?;
-            let ledger = SqliteRunLedger::open_read_only(paths.ledger()).map_err(local_error)?;
-            let stored = ledger
-                .get(&params.run_id)
-                .await
-                .map_err(local_error)?
-                .ok_or_else(|| invalid_request("run is not suspended"))?;
-            let suspension = stored
-                .snapshot
-                .suspension
-                .as_ref()
-                .filter(|_| stored.snapshot.phase == crate::v2_run_ledger::RunPhase::Suspended)
-                .ok_or_else(|| invalid_request("answer requires a suspended run"))?;
-            let resolution = crate::native_v2_request::resolve(
-                suspension,
-                params.from.as_ref(),
-                crate::native_v2_runner::current_timestamp(),
-            )
-            .map_err(invalid_request)?;
-            crate::native_v2_request::validate_resolution(
-                &stored.snapshot,
-                &params.successor_run_id,
-                &resolution,
-            )
-            .map_err(invalid_request)?;
-            Some(resolution)
-        } else {
-            None
-        };
+        let mut request_resolution = self.resolve_local_request(&params).await?;
         let expired = matches!(
             request_resolution,
-            Some(openengine_cluster_protocol::RequestResolution::Expiry {})
+            Some(openengine_cluster_protocol::RequestResolution::Expiry { .. })
         );
         let (checkpoint, restore) = self
             .checkpoint_selection(&params, &recovery, discard_workspace_changes)?
@@ -588,48 +547,62 @@ impl LocalCliBackend {
                 ))
             })?;
         }
-        recovery.successor_run_id = Some(params.successor_run_id.clone());
-        recovery.pending_restore = restore;
-        self.write_recovery_document(&params.run_id, &recovery)?;
-        if let Err(failure) = self
-            .start_prepared_controller_with_lineage(
-                prepared,
-                Some((params.run_id.clone(), request_resolution)),
-                checkpoint,
-            )
-            .await
-        {
-            let handoff = if failure.controller_stopped {
-                Duration::ZERO
-            } else {
-                self.ready_timeout
-            };
-            self.reconcile_local_resume_claim(&params.run_id, handoff)
+        let mut input_claim = None;
+        let result = async {
+            input_claim = self
+                .accept_request_files(&params, &prepared, &mut request_resolution)
                 .await?;
-            if failure.controller_stopped && recovery.pending_restore.is_some() {
-                // Best effort: the recorded pending restore keeps this stage owned until removed.
-                let _ = remove_restore_stage(&recovery.workspace, &params.successor_run_id);
+            recovery.successor_run_id = Some(params.successor_run_id.clone());
+            recovery.pending_restore = restore;
+            self.write_recovery_document(&params.run_id, &recovery)?;
+            if let Err(failure) = self
+                .start_prepared_controller_with_lineage(
+                    prepared,
+                    Some((params.run_id.clone(), request_resolution)),
+                    checkpoint,
+                )
+                .await
+            {
+                let handoff = if failure.controller_stopped {
+                    Duration::ZERO
+                } else {
+                    self.ready_timeout
+                };
+                self.reconcile_local_resume_claim(&params.run_id, handoff)
+                    .await?;
+                if failure.controller_stopped && recovery.pending_restore.is_some() {
+                    // Best effort: the recorded pending restore keeps this stage owned until removed.
+                    let _ = remove_restore_stage(&recovery.workspace, &params.successor_run_id);
+                }
+                return Err(failure.error);
             }
-            return Err(failure.error);
+            if recovery.pending_restore.take().is_some() {
+                // Readiness follows the complete restore and durable admission. If this write fails,
+                // reconciliation can prove completion from that matching successor's admission.
+                let _ = self.write_recovery_document(&params.run_id, &recovery);
+            }
+            let successor = self.read_recovery_document(&params.successor_run_id)?;
+            debug_assert_eq!(successor.resumed_from.as_ref(), Some(&params.run_id));
+            if expired {
+                return Err(invalid_request(format!(
+                    "request expired; successor {}",
+                    params.successor_run_id.as_str()
+                )));
+            }
+            Ok(openengine_cluster_protocol::RunResumeResult {
+                current_part_id: params.successor_run_id.clone(),
+                run_id: params.successor_run_id.clone(),
+                resumed_from: params.run_id.clone(),
+            })
         }
-        if recovery.pending_restore.take().is_some() {
-            // Readiness follows the complete restore and durable admission. If this write fails,
-            // reconciliation can prove completion from that matching successor's admission.
-            let _ = self.write_recovery_document(&params.run_id, &recovery);
+        .await;
+        if result.is_err()
+            && let Some(claim) = input_claim
+        {
+            self.release_refused_input_claim(&params.successor_run_id, &claim)
+                .await?;
         }
-        let successor = self.read_recovery_document(&params.successor_run_id)?;
-        debug_assert_eq!(successor.resumed_from.as_ref(), Some(&params.run_id));
-        if expired {
-            return Err(invalid_request(format!(
-                "request expired; successor {}",
-                params.successor_run_id.as_str()
-            )));
-        }
-        Ok(openengine_cluster_protocol::RunResumeResult {
-            current_part_id: params.successor_run_id.clone(),
-            run_id: params.successor_run_id,
-            resumed_from: params.run_id,
-        })
+        result
     }
     async fn prepare_successor(
         &self,
@@ -1112,7 +1085,11 @@ impl NativeV2CliBackend for LocalCliBackend {
             .map_err(|error| NativeV2CliError::Usage(error.to_string()))?;
         // Any other text would compare as a position and read as an empty or a full inbox.
         if let Some(after) = &params.after
-            && validate_local_run_id(after).is_err()
+            && {
+                let (run, id) = crate::v2_run_ledger::inbox::cursor_parts(after);
+                validate_local_run_id(&RunId::new(run)).is_err()
+                    || id.is_some_and(|id| openengine_cluster_protocol::VectorId::new(id).is_err())
+            }
         {
             return Err(NativeV2CliError::Usage(
                 "inbox cursor is not a run ID".to_owned(),
@@ -1123,37 +1100,44 @@ impl NativeV2CliBackend for LocalCliBackend {
         runs.sort_by(|a, b| a.run_id.as_str().cmp(b.run_id.as_str()));
         let now = crate::native_v2_runner::current_timestamp();
         for status in runs {
-            if params
-                .after
-                .as_ref()
-                .is_some_and(|after| status.run_id.as_str() <= after.as_str())
-            {
+            if !crate::v2_run_ledger::inbox::includes_run(&params, &status.run_id) {
                 continue;
             }
             if !matches!(
                 status.status,
-                openengine_cluster_protocol::RunStatus::Suspended {
-                    suspension: openengine_cluster_protocol::RunSuspension::Request { .. },
-                    ..
-                }
+                openengine_cluster_protocol::RunStatus::Admitted {}
+                    | openengine_cluster_protocol::RunStatus::Running { .. }
+                    | openengine_cluster_protocol::RunStatus::Suspended { .. }
             ) || status.workspace_recovery.successor_run_id.is_some()
             {
                 continue;
             }
-            if let openengine_cluster_protocol::RunStatus::Suspended { suspension, .. } =
-                &status.status
-                && let Some(mut entry) =
-                    crate::v2_run_ledger::inbox::entry(status.part_id, suspension, now)
-            {
-                entry.run_id = status.run_id;
-                requests.push(entry);
-            }
-            if requests.len() > params.limit.unwrap_or(50) as usize {
-                break;
+            let (paths, _directory) = self.recorded_storage(&status.part_id)?;
+            let ledger = SqliteRunLedger::open_read_only(paths.ledger()).map_err(local_error)?;
+            if let Some(stored) = ledger.get(&status.part_id).await.map_err(local_error)? {
+                let rows = crate::v2_run_ledger::inbox::entries(
+                    &stored.snapshot,
+                    &status.run_id,
+                    now,
+                    params.include_request_ids,
+                );
+                if crate::v2_run_ledger::inbox::append_page(&mut requests, rows, &params) {
+                    break;
+                }
             }
         }
         crate::v2_run_ledger::inbox::page(requests, params).map_err(vector_error)
     }
+    async fn release_rejected_answer_uploads(
+        &self,
+        run: &RunSelector,
+        request_id: Option<&openengine_cluster_protocol::VectorId>,
+        output: &serde_json::Value,
+    ) -> Result<(), NativeV2CliError> {
+        self.release_selected_answer_uploads(run, request_id, output)
+            .await
+    }
+
     async fn inbox_show(
         &self,
         target: Option<&str>,
@@ -1172,10 +1156,11 @@ impl NativeV2CliBackend for LocalCliBackend {
         for id in candidates {
             let (paths, _directory) = self.recorded_storage(id)?;
             let ledger = SqliteRunLedger::open_read_only(paths.ledger()).map_err(local_error)?;
-            match crate::v2_run_ledger::inbox::show(
+            match crate::v2_run_ledger::inbox::show_selected(
                 &ledger,
                 id,
                 crate::native_v2_runner::current_timestamp(),
+                params.request_id.as_ref(),
             )
             .await
             {
@@ -1190,13 +1175,14 @@ impl NativeV2CliBackend for LocalCliBackend {
         let mut request = owned.ok_or_else(|| vector_error(RunLedgerError::VectorNotFound))?;
         request.run_id = lineage.root().clone();
         if let Some(successor) = lineage.successor(&request.part_id) {
-            let (paths, _directory) = self.recorded_storage(successor)?;
+            let (paths, _directory) = self.recorded_storage(lineage.current())?;
             let successor_ledger =
                 SqliteRunLedger::open_read_only(paths.ledger()).map_err(local_error)?;
             crate::v2_run_ledger::inbox::with_successor(
                 &successor_ledger,
                 request,
-                successor.clone(),
+                (successor, lineage.current()),
+                crate::native_v2_runner::current_timestamp(),
             )
             .await
             .map_err(vector_error)
@@ -1312,21 +1298,35 @@ impl NativeV2CliBackend for LocalCliBackend {
         params: openengine_cluster_protocol::RunResumeParams,
         discard_workspace_changes: bool,
     ) -> Result<openengine_cluster_protocol::RunResumeResult, NativeV2CliError> {
-        require_local(target)?;
-        let (lineage, part) = self
-            .select_part(&params.run_id, Some(&params.part_id), true)
-            .await?;
-        let mut receipt = self
-            .resume_local(
-                openengine_cluster_protocol::RunResumeParams {
-                    run_id: part,
-                    ..params
-                },
-                discard_workspace_changes,
-            )
-            .await?;
-        receipt.run_id = lineage.root().clone();
-        Ok(receipt)
+        let result = async {
+            require_local(target)?;
+            let (lineage, part) = self
+                .select_part(&params.run_id, Some(&params.part_id), true)
+                .await?;
+            let physical = openengine_cluster_protocol::RunResumeParams {
+                run_id: part.clone(),
+                ..params.clone()
+            };
+            let mut receipt = self
+                .resume_or_answer_local(physical, discard_workspace_changes)
+                .await?;
+            receipt.run_id = lineage.root().clone();
+            Ok(receipt)
+        }
+        .await;
+        if let Some(RunResumeFrom::Answer { output, .. }) = &params.from
+            && !matches!(&result, Err(NativeV2CliError::Remote { code, .. })
+                if code == openengine_cluster_protocol::RUN_CONFLICT)
+        {
+            let _ = self
+                .release_answer_uploads(
+                    &params.part_id,
+                    params.from.as_ref().and_then(|from| from.request_id()),
+                    output,
+                )
+                .await;
+        }
+        result
     }
 
     async fn run_discard_workspace(
@@ -1393,11 +1393,14 @@ fn reject_suspended_selection(
         openengine_cluster_protocol::RunStatus::Suspended { .. }
     ) && matches!(
         from,
-        Some(RunResumeFrom::Answer { .. } | RunResumeFrom::Expiry {})
+        Some(RunResumeFrom::Answer { .. } | RunResumeFrom::Expiry { .. })
     ) {
         return Err(invalid_request("answer requires a suspended run"));
     }
     if let openengine_cluster_protocol::RunStatus::Suspended { suspension, .. } = status {
+        if from.and_then(RunResumeFrom::request_id).is_some() && !discard {
+            return Ok(());
+        }
         if matches!(
             suspension,
             openengine_cluster_protocol::RunSuspension::Request { .. }
@@ -1415,7 +1418,7 @@ fn reject_suspended_selection(
         }
         if matches!(
             from,
-            Some(RunResumeFrom::Answer { .. } | RunResumeFrom::Expiry {})
+            Some(RunResumeFrom::Answer { .. } | RunResumeFrom::Expiry { .. })
         ) {
             return Err(invalid_request("answer requires a request suspension"));
         }

@@ -323,6 +323,8 @@ impl CheckpointSeed {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct StorageConfiguration {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inputs: Vec<PathBuf>,
     format: u32,
     repository: PathBuf,
     program: restic::ResticProgram,
@@ -335,17 +337,44 @@ struct StoredSnapshot {
     restic_snapshot: String,
 }
 
+#[derive(Deserialize, Serialize)]
+struct ForwardSnapshot {
+    history_digest: String,
+    snapshot: SnapshotId,
+}
+
+impl ForwardSnapshot {
+    fn load(path: &Path, history_digest: &str) -> Result<Option<SnapshotId>, CheckpointError> {
+        match catalog::read::<Self>(path) {
+            Ok(record) if record.history_digest == history_digest => Ok(Some(record.snapshot)),
+            Ok(_) => Err(catalog::invalid("parked checkpoint history changed")),
+            Err(CheckpointError(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn history_digest(history: &[DurableExecution]) -> Result<String, CheckpointError> {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, history)
+            .map_err(|_| catalog::invalid("invalid checkpoint history"))?;
+        Ok(format!("{:x}", digest.finalize()))
+    }
+}
+
 #[derive(Default)]
 struct CaptureState {
     boundary: Option<ExecutionBoundary>,
     snapshot: Option<SnapshotId>,
     restic_snapshot: Option<restic::SnapshotId>,
     last_writer: Option<u64>,
+    file_answers: usize,
     initialized: bool,
 }
 
 /// Deduplicated local and direct-target storage backed by one Restic recovery-lineage repository.
 pub struct ResticCheckpointStore {
+    inputs: Vec<PathBuf>,
     run_log: OnceLock<(RunId, Arc<dyn crate::v2_run_ledger::RunLedger>)>,
     redactions: Vec<String>,
     #[cfg(test)]
@@ -378,6 +407,22 @@ pub(crate) struct ResticCheckpointStoreTestConfig {
     pub(crate) program: restic::ResticProgram,
 }
 
+fn copy_checkpoint_inputs(
+    inputs: &[PathBuf],
+    snapshot_root: &Path,
+    operation: &filesystem::SnapshotOperation,
+) -> std::io::Result<()> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let destination = snapshot_root.join("inputs");
+    crate::execution::platform::private_directory(&destination)?;
+    for (index, root) in inputs.iter().enumerate() {
+        operation.copy(root, &destination.join(index.to_string()))?;
+    }
+    Ok(())
+}
+
 impl ResticCheckpointStore {
     pub fn new(
         directory: PathBuf,
@@ -396,16 +441,34 @@ impl ResticCheckpointStore {
         )
     }
 
+    /// A parked local group has already published its entry checkpoint and storage configuration.
+    pub(crate) fn reopen(
+        directory: &Path,
+        workspace: PathBuf,
+        writers: BTreeSet<NodeName>,
+    ) -> Result<Self, CheckpointError> {
+        let config = storage_configuration(directory)?;
+        let request = ResticCheckpointStoreRequest {
+            directory: directory.to_owned(),
+            repository: config.repository,
+            workspace,
+            writers,
+        };
+        let mut store = Self::from_program(request, config.program.for_restore()?);
+        store.inputs = config.inputs;
+        // Entry capture already initialized this repository. Recovery can use a relocated
+        // Restic binary without rewriting the original storage configuration.
+        store.state = Arc::new(Mutex::new(CaptureState {
+            initialized: true,
+            ..Default::default()
+        }));
+        Ok(store)
+    }
+
     pub(crate) fn new_with_fallback(
         request: ResticCheckpointStoreRequest,
         fallback: Option<&Path>,
     ) -> Result<Self, CheckpointError> {
-        let ResticCheckpointStoreRequest {
-            directory,
-            repository,
-            workspace,
-            writers,
-        } = request;
         let program = restic::ResticProgram::discover().or_else(|error| {
             let Some(directory) = fallback else {
                 return Err(error);
@@ -421,10 +484,21 @@ impl ResticCheckpointStore {
         });
         #[cfg(test)]
         let program = program.or_else(|_| {
-            crate::execution::platform::private_directory(&repository)?;
-            restic::ResticProgram::fake(&repository)
+            crate::execution::platform::private_directory(&request.repository)?;
+            restic::ResticProgram::fake(&request.repository)
         });
-        Ok(Self {
+        Ok(Self::from_program(request, program?))
+    }
+
+    fn from_program(request: ResticCheckpointStoreRequest, program: restic::ResticProgram) -> Self {
+        let ResticCheckpointStoreRequest {
+            directory,
+            repository,
+            workspace,
+            writers,
+        } = request;
+        Self {
+            inputs: Vec::new(),
             run_log: OnceLock::new(),
             redactions: Vec::new(),
             #[cfg(test)]
@@ -435,30 +509,30 @@ impl ResticCheckpointStore {
             delivery: DeliveryCheckpointStore::new(repository.clone()),
             directory,
             repository,
-            program: program?,
+            program,
             workspace,
             writers,
             state: Arc::default(),
-        })
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn with_program(config: ResticCheckpointStoreTestConfig) -> Self {
-        Self {
-            run_log: OnceLock::new(),
-            redactions: Vec::new(),
-            restic_deadline: None,
-            conversations: Mutex::new(None),
-            conversation_restore: None,
-            stopping: None,
-            delivery: DeliveryCheckpointStore::new(config.repository.clone()),
-            directory: config.directory,
-            repository: config.repository,
-            program: config.program,
-            workspace: config.workspace,
-            writers: config.writers,
-            state: Arc::default(),
-        }
+        Self::from_program(
+            ResticCheckpointStoreRequest {
+                directory: config.directory,
+                repository: config.repository,
+                workspace: config.workspace,
+                writers: config.writers,
+            },
+            config.program,
+        )
+    }
+
+    #[must_use]
+    pub fn with_file_inputs(mut self, inputs: Vec<PathBuf>) -> Self {
+        self.inputs = inputs;
+        self
     }
 
     #[must_use]
@@ -488,10 +562,13 @@ impl ResticCheckpointStore {
     }
 
     fn last_writer(&self, history: &[DurableExecution]) -> Result<Option<u64>, CheckpointError> {
-        if history
-            .iter()
-            .any(|execution| matches!(execution.state, DurableExecutionState::Active))
-        {
+        if history.iter().any(|execution| {
+            matches!(execution.state, DurableExecutionState::Active)
+                && execution
+                    .branch
+                    .as_ref()
+                    .is_none_or(|branch| branch.suspension.is_none())
+        }) {
             return Err(catalog::invalid("cannot snapshot active executions"));
         }
         Ok(history
@@ -504,9 +581,14 @@ impl ResticCheckpointStore {
     async fn capture_if_changed(
         &self,
         state: &mut CaptureState,
-        last_writer: Option<u64>,
+        history: &[DurableExecution],
     ) -> Result<SnapshotId, CheckpointError> {
-        if state.last_writer == last_writer {
+        let last_writer = self.last_writer(history)?;
+        let file_answers = history
+            .iter()
+            .filter(|e| e.branch.as_ref().is_some_and(|b| b.received_files))
+            .count();
+        if (state.last_writer, state.file_answers) == (last_writer, file_answers) {
             if let Some(snapshot) = &state.snapshot {
                 return Ok(snapshot.clone());
             }
@@ -520,24 +602,26 @@ impl ResticCheckpointStore {
         let workspace = self.workspace.clone();
         let operation = filesystem::SnapshotOperation::current(self.stopping.clone());
         let conversations = self.conversations.lock().await.clone();
+        let inputs = self.inputs.clone();
         let operation_stop = self.stopping.clone();
         let (stage, snapshot) = tokio::task::spawn_blocking(move || {
             let stages = directory.join("staging");
             crate::execution::platform::private_directory(&stages)?;
             let stage = filesystem::private_stage(&stages, ".capture-")?;
+            // Windows canonicalization gives descendants an extended-length path. Accepted
+            // input names can otherwise exceed MAX_PATH inside this nested snapshot stage.
+            let stage_root = stage.path().canonicalize()?;
             let snapshot = filesystem::capture_with(
                 &workspace,
-                &stage.path().join("snapshots"),
+                &stage_root.join("snapshots"),
                 &(),
                 &operation,
             )?;
+            let snapshot_root = stage_root.join("snapshots").join(snapshot.as_str());
+            copy_checkpoint_inputs(&inputs, &snapshot_root, &operation)?;
             if let Some(conversations) = conversations {
                 // This optional payload must never prevent workspace checkpoint publication.
-                let target = stage
-                    .path()
-                    .join("snapshots")
-                    .join(snapshot.as_str())
-                    .join("conversations");
+                let target = snapshot_root.join("conversations");
                 let request = operation_stop
                     .clone()
                     .unwrap_or_else(|| tokio::sync::watch::channel(false).1);
@@ -568,7 +652,31 @@ impl ResticCheckpointStore {
         state.snapshot = Some(snapshot.clone());
         state.restic_snapshot = Some(restic_snapshot);
         state.last_writer = last_writer;
+        state.file_answers = file_answers;
         self.log_capture(true).await;
+        Ok(snapshot)
+    }
+
+    /// The receipt can outlive an interrupted publication of the latest checkpoint pointer.
+    async fn forward_snapshot(
+        &self,
+        history: &[DurableExecution],
+    ) -> Result<SnapshotId, CheckpointError> {
+        let history_digest = ForwardSnapshot::history_digest(history)?;
+        let path = self.directory.join("forward.json");
+        let mut state = self.state.lock().await;
+        if let Some(snapshot) = ForwardSnapshot::load(&path, &history_digest)? {
+            return Ok(snapshot);
+        }
+        self.delivery.finish(history).await?;
+        let snapshot = self.capture_if_changed(&mut state, history).await?;
+        catalog::write_atomic(
+            &path,
+            &ForwardSnapshot {
+                history_digest,
+                snapshot: snapshot.clone(),
+            },
+        )?;
         Ok(snapshot)
     }
 
@@ -584,6 +692,7 @@ impl ResticCheckpointStore {
     async fn prepare_storage(&self) -> Result<(), CheckpointError> {
         crate::execution::platform::private_directory(&self.directory)?;
         let expected = StorageConfiguration {
+            inputs: self.inputs.clone(),
             format: STORAGE_FORMAT,
             repository: std::path::absolute(&self.repository)?,
             program: self.program.clone(),
@@ -642,9 +751,19 @@ impl RunCheckpointStore for ResticCheckpointStore {
 
     async fn suspend(
         &self,
-        _history: &[DurableExecution],
+        history: &[DurableExecution],
         _vectors: &[openengine_cluster_protocol::RunVector],
     ) -> Result<(), CheckpointError> {
+        if !history.iter().any(|execution| {
+            execution
+                .branch
+                .as_ref()
+                .is_some_and(|branch| branch.suspension.is_some())
+        }) {
+            return Ok(());
+        }
+        let snapshot = self.forward_snapshot(history).await?;
+        catalog::write_atomic(&self.directory.join("latest.json"), &snapshot)?;
         Ok(())
     }
 
@@ -671,8 +790,7 @@ impl RunCheckpointStore for ResticCheckpointStore {
         if state.boundary.as_ref() == Some(boundary) {
             return Ok(());
         }
-        let last_writer = self.last_writer(history)?;
-        let snapshot = self.capture_if_changed(&mut state, last_writer).await?;
+        let snapshot = self.capture_if_changed(&mut state, history).await?;
         let directory = self.directory.clone();
         let boundary = boundary.clone();
         let history = history.to_vec();
@@ -687,10 +805,9 @@ impl RunCheckpointStore for ResticCheckpointStore {
     }
 
     async fn finish(&self, history: &[DurableExecution]) -> Result<(), CheckpointError> {
-        let last_writer = self.last_writer(history)?;
         let mut state = self.state.lock().await;
         self.delivery.finish(history).await?;
-        let snapshot = self.capture_if_changed(&mut state, last_writer).await?;
+        let snapshot = self.capture_if_changed(&mut state, history).await?;
         catalog::write_atomic(&self.directory.join("latest.json"), &snapshot)?;
         Ok(())
     }
@@ -953,17 +1070,48 @@ pub(crate) async fn restore_with(
             tokio::task::spawn_blocking(move || {
                 // Retain the disposable stage until validation and replacement have both completed.
                 let _stage = stage;
-                filesystem::restore_staged_with(&restored, &workspace, &operation)
+                restore_staged_checkpoint(&restored, &workspace, &configuration.inputs, &operation)
             })
             .await
             .map_err(|_| catalog::invalid("checkpoint replacement task failed"))?
         }
         // Hosted preparation drops this future on force-stop or at its timeout and then cleans up
         // the workspace. Replacement therefore stays inside one poll: no writer outlives the drop.
-        None => filesystem::restore_staged(&restored, workspace),
+        None => restore_staged_checkpoint(
+            &restored,
+            workspace,
+            &configuration.inputs,
+            &filesystem::SnapshotOperation::uncancelled(),
+        ),
     };
     replaced.map_err(|error| progress.failed("replacing the workspace", error))?;
     Ok(seed)
+}
+
+fn restore_staged_checkpoint(
+    restored: &Path,
+    workspace: &Path,
+    inputs: &[PathBuf],
+    operation: &filesystem::SnapshotOperation,
+) -> std::io::Result<()> {
+    let mut stages = Vec::new();
+    for (index, root) in inputs.iter().enumerate() {
+        let parent = root
+            .parent()
+            .ok_or_else(|| std::io::Error::other("input root has no parent"))?;
+        let stage = filesystem::private_stage(parent, ".input-restore-")?;
+        operation.copy(
+            &restored.join("inputs").join(index.to_string()),
+            &stage.path().join("tree"),
+        )?;
+        stages.push((stage, root));
+    }
+    filesystem::restore_staged_with(restored, workspace, operation)?;
+    for (stage, root) in stages {
+        crate::native_v2_files::inputs::remove_input_tree(root)?;
+        std::fs::rename(stage.path().join("tree"), root)?;
+    }
+    Ok(())
 }
 
 struct RestoreProgress {

@@ -206,6 +206,16 @@ pub use crate::active_memory::postmortem::{
 /// Returned error details enter user logs; implementations must redact owned credentials.
 #[async_trait]
 pub trait SessionFactory: Send + Sync {
+    /// Validate saved material before it can be carried into another checkpoint, even when the
+    /// node is never visited. Custom factories keep ownership of their existing opaque formats.
+    fn validate_conversation(
+        &self,
+        _binding: &NodeRuntimeBinding,
+        _source: &conversations::ConversationSource,
+    ) -> Result<(), &'static str> {
+        Ok(())
+    }
+
     async fn open(
         &self,
         invocation: &NodeInvocation,
@@ -221,6 +231,8 @@ pub trait AgentContextProvider: Send + Sync {
 
 #[derive(Clone)]
 pub struct DriverInvocation {
+    /// Host-owned run input roots, independent of workspace and authored values.
+    pub file_roots: Vec<std::path::PathBuf>,
     pub dispatch: NodeDispatchMetadata,
     /// Transient host context; never part of the authored graph or durable invocation.
     pub host_context: Option<String>,
@@ -238,6 +250,16 @@ pub struct DriverInvocation {
 }
 
 impl DriverInvocation {
+    pub(crate) fn filepaths<'a>(
+        &'a self,
+        workspace: &'a std::path::Path,
+    ) -> response::FilepathContext<'a> {
+        response::FilepathContext {
+            workspace,
+            inputs: &self.file_roots,
+        }
+    }
+
     pub(crate) fn agent_prompt(&self) -> Result<String, NodeRunnerError> {
         self.agent_prompt_with_delivery(ResponseDelivery::Message)
     }
@@ -300,6 +322,7 @@ struct DeliveryPublication {
 
 #[derive(Clone)]
 pub struct DriverControl {
+    conversation_checkpoints: bool,
     restored_conversation: Arc<AtomicBool>,
     delivery_publication: Arc<Mutex<DeliveryPublication>>,
     delivery_state: Option<crate::native_v2_contract::DeliveryCheckpoint>,
@@ -309,6 +332,12 @@ pub struct DriverControl {
 }
 
 impl DriverControl {
+    /// Whether the host requested conversation checkpoints for this run-scoped session.
+    #[must_use]
+    pub fn prepares_conversation_checkpoints(&self) -> bool {
+        self.conversation_checkpoints
+    }
+
     pub(crate) fn mark_conversation_restored(&self) {
         self.restored_conversation.store(true, Ordering::Release);
     }
@@ -462,6 +491,9 @@ pub trait NodeDriver: Send + Sync {
 
 #[async_trait]
 pub trait NodeRunner: Send + Sync {
+    /// Publish host-validated input roots for dispatches after a live file answer commits.
+    fn replace_file_inputs(&self, _roots: Vec<std::path::PathBuf>) {}
+
     fn delivery_hooks(&self) -> Option<Arc<crate::active_memory::hooks::ActiveMemoryHooks>> {
         None
     }
@@ -480,8 +512,8 @@ pub trait NodeRunner: Send + Sync {
         self.capture_conversations(run_id).await
     }
 
-    /// Restored history identifies eligible node instances; a restart at the graph root supplies
-    /// none.
+    /// Initialize the attached conversation store before dispatch, including for a fresh run.
+    /// Restored history identifies eligible node instances; a restart at the graph root supplies none.
     async fn restore_conversations(
         &self,
         _history: &[crate::full_v1_reducer::DurableExecution],
@@ -510,6 +542,7 @@ pub trait AuxiliaryRunnerFactory: Send + Sync {
 }
 
 struct NativeAuxiliaryRunnerFactory {
+    file_roots: watch::Sender<Vec<std::path::PathBuf>>,
     agent_context: Option<Arc<dyn AgentContextProvider>>,
     driver: Arc<dyn NodeDriver>,
     sessions: SessionPool,
@@ -533,6 +566,7 @@ pub(crate) const AUXILIARY_EXECUTION_OFFSET: u64 =
 impl AuxiliaryRunnerFactory for NativeAuxiliaryRunnerFactory {
     fn fork(&self, admitted: &AdmittedRun) -> Result<Arc<dyn NodeRunner>, NodeRunnerError> {
         let runner: Arc<dyn NodeRunner> = Arc::new(NativeNodeRunner {
+            file_roots: self.file_roots.clone(),
             agent_context: self.agent_context.clone(),
             driver: self.driver.clone(),
             sessions: self.sessions.isolated(),
@@ -570,6 +604,7 @@ impl AuxiliaryRunnerFactory for NativeAuxiliaryRunnerFactory {
 
 #[derive(Clone)]
 pub struct NativeNodeRunner {
+    file_roots: watch::Sender<Vec<std::path::PathBuf>>,
     agent_context: Option<Arc<dyn AgentContextProvider>>,
     driver: Arc<dyn NodeDriver>,
     sessions: SessionPool,
@@ -581,7 +616,12 @@ pub struct NativeNodeRunner {
 }
 
 impl NativeNodeRunner {
-    /// Attach transient host context without changing the admitted graph or runtime plan.
+    #[must_use]
+    pub fn with_file_inputs(mut self, roots: Vec<std::path::PathBuf>) -> Self {
+        self.file_roots = watch::Sender::new(roots);
+        self
+    }
+
     #[must_use]
     pub fn with_agent_context(mut self, context: Option<Arc<dyn AgentContextProvider>>) -> Self {
         self.agent_context = context;
@@ -591,6 +631,7 @@ impl NativeNodeRunner {
     #[must_use]
     pub fn auxiliary_factory(&self) -> Arc<dyn AuxiliaryRunnerFactory> {
         Arc::new(NativeAuxiliaryRunnerFactory {
+            file_roots: self.file_roots.clone(),
             agent_context: self.agent_context.clone(),
             driver: self.driver.clone(),
             sessions: self.sessions.clone(),
@@ -603,7 +644,11 @@ impl NativeNodeRunner {
         driver: Arc<dyn NodeDriver>,
         sessions: Arc<dyn SessionFactory>,
     ) -> Result<Self, NodeRunnerError> {
-        Self::from_sessions(admitted, driver, SessionPool::new(sessions))
+        Self::from_sessions(
+            admitted,
+            driver,
+            SessionPool::new(sessions, admitted.runtime.workspace_checkpoints),
+        )
     }
 
     /// Builds an owner-scoped runner whose sessions survive serialized runs.
@@ -621,6 +666,7 @@ impl NativeNodeRunner {
         sessions: SessionPool,
     ) -> Result<Self, NodeRunnerError> {
         Ok(Self {
+            file_roots: watch::Sender::new(Vec::new()),
             agent_context: None,
             driver,
             sessions,
@@ -649,6 +695,10 @@ impl NativeNodeRunner {
 
 #[async_trait]
 impl NodeRunner for NativeNodeRunner {
+    fn replace_file_inputs(&self, roots: Vec<std::path::PathBuf>) {
+        self.file_roots.send_replace(roots);
+    }
+
     fn delivery_hooks(&self) -> Option<Arc<crate::active_memory::hooks::ActiveMemoryHooks>> {
         self.driver.delivery_hooks()
     }
@@ -685,7 +735,10 @@ impl NodeRunner for NativeNodeRunner {
         history: &[crate::full_v1_reducer::DurableExecution],
         files: Option<conversations::ConversationFiles>,
     ) {
-        let receipts = self.sessions.restore_conversations(history, files).await;
+        let receipts = self
+            .sessions
+            .restore_conversations(&self.roles, history, files)
+            .await;
         if let Some(hooks) = self.driver.delivery_hooks() {
             for (instance, receipts) in receipts {
                 hooks.restore_steers(instance.get(), receipts);
@@ -721,6 +774,7 @@ impl NodeRunner for NativeNodeRunner {
             .register(&reference, cancel_sender.clone())
             .await?;
         let runtime = RunnerTaskRuntime {
+            file_roots: self.file_roots.borrow().clone(),
             agent_context: self.agent_context.clone(),
             driver: self.driver.clone(),
             sessions: self.sessions.clone(),
@@ -779,6 +833,7 @@ impl NodeRunner for NativeNodeRunner {
 }
 
 struct RunnerTaskRuntime {
+    file_roots: Vec<std::path::PathBuf>,
     agent_context: Option<Arc<dyn AgentContextProvider>>,
     driver: Arc<dyn NodeDriver>,
     sessions: SessionPool,
@@ -834,6 +889,7 @@ async fn execute(
     let driver_invocation = DriverInvocation {
         dispatch: task.request.dispatch,
         host_context,
+        file_roots: runtime.file_roots,
         node: task.request.invocation.clone(),
         role: task.role,
         response: response.clone(),
@@ -844,6 +900,7 @@ async fn execute(
         auxiliary: task.auxiliary,
     };
     let control = DriverControl {
+        conversation_checkpoints: runtime.sessions.prepares_conversations(),
         restored_conversation: Arc::default(),
         delivery_publication: Arc::new(Mutex::new(DeliveryPublication {
             generation: task

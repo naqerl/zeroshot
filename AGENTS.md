@@ -17,6 +17,8 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   released commit.
 - Pull request descriptions keep a nonempty `## Summary` with the user-facing change. Release notes
   come from that summary in the immutable squash commit, not from mutable GitHub metadata.
+  PR Policy's `semantic` check validates proposed summaries with the release generator's parser
+  and reruns on body edits; individual development commits retain Conventional Commit linting.
 - Worker git operations are allowed only inside an isolated worktree/container or explicit PR/ship
   delivery flow.
 - Do not recreate the retired Node.js product, its commands, configuration, state, release workflow,
@@ -109,8 +111,9 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   and does not count against them. A steer is the operator's own words and is never placed
   inside a tool result, which a model may refuse to follow. At a tool call it travels as a user
   message through the harness's message channel where one exists (`SteerCarrier`): Claude Code's
-  stream-json stdin, Copilot's `session.send` in `immediate` mode, Pi's steering queue and a stored
-  OpenCode session message; Codex and Hermes take it inside hook context. A steer sent as a
+  and Antigravity's stream-json stdin, Copilot's `session.send` in `immediate` mode, Pi's steering
+  queue and a stored OpenCode session message; Codex and Hermes take it inside hook context. A
+  steer sent as a
   message is framed in its sender's first person and repeats the request to follow it after the
   text: the descriptive frame of prompts and hook context reads there as quoted material, which
   a small model dismisses. A message is receipted
@@ -121,12 +124,13 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   and the snapshot keeps the receipt. One tool call hands over at most 1 MiB of steers; later ones
   wait for the next tool call or prompt. A native subagent's tool call never carries or receipts a
   steer inside hook context; a message reaches the node's own conversation whichever tool call
-  asked. Claude Code's stdin normally closes after a turn's result with no steer outstanding.
+  asked. A stream-json stdin normally closes after a turn's result with no steer outstanding.
   If sent steers remain unacknowledged after a result, stdin closes after a 60-second grace period
   so a missing replay acknowledgement cannot keep the turn alive indefinitely. Delivery stays
   unconfirmed: those steers have no receipts and remain due for a later prompt.
-  A tool-call memory lesson is a session entry on Pi and a stored message on OpenCode, and hook
-  context elsewhere. There is no cumulative conversation/run budget. ID/revision deduplication persists for each provider conversation,
+  A tool-call memory lesson is a session entry on Pi, a stored message on OpenCode, a user message
+  on Antigravity, and hook context elsewhere. There is no cumulative conversation/run budget.
+  ID/revision deduplication persists for each provider conversation,
   including compaction; new conversations and conversations continued in a successor receive fresh
   memory delivery sets. Copilot writes no hook context to its session, so there a tool-call
   lesson is deduplicated per execution and a later execution is given it again
@@ -397,23 +401,44 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   the separate `openengine.runtime-harnesses/v1` discovery extension; older targets without it
   retain legacy core submissions, while contributed lanes require positive advertisement.
   Local adapters preserve native configuration discovery when provider credentials are declared.
-  OpenCode retains its original HOME/XDG paths and native managed, global/project, plugin and MCP
-  resources. A private dependency-free native plugin applies declared authentication or endpoints
-  to the selected provider after native resolution and checks outgoing authentication headers
-  after native header hooks and before the SDK transport. Arbitrary native custom transport code
-  remains trusted executable code and may replace HTTP behavior.
-  Mask only the selected stored login in private process state; preserve unrelated native auth for
-  well-known discovery. The native `auth.set` wrapper supplies its original file or inline authority only within
-  that write's async scope, so concurrent model requests retain selected authentication. OpenCode owns
-  auth-file writes. The GitHub lane seeds private native OAuth state and retains its native provider
-  loader, endpoint metadata and request authentication; declared tokens never replace saved logins.
+  OpenCode 2 keeps the user's HOME, XDG_CONFIG_HOME and native managed, global/project,
+  plugin and MCP resources. Each node session gets private XDG data, state and cache
+  directories under its private home. On local runs without a declared credential, the saved
+  login for the lane's integration is copied with `auth export --standalone <integration>` and
+  `auth import --standalone`; only its active credential moves and exported secrets are
+  redacted. Go selects the integration from the native user profile, including older standalone
+  Go keys. Helpers use the lane's credentials and execution environment. The export loads an
+  owned plugin that resolves the active connection first, so
+  OpenCode renews an expiring OAuth login in the user's profile under its own lock. An OAuth
+  login with a lifetime moves without its refresh token and without an expiry, so the private
+  node never renews it itself. Later turns reconcile the private copy with the active account,
+  including metadata changes and logout.
+  Other logins move once per session. A turn that outlives the access token fails with an
+  authentication error, and the next turn starts with a renewed one. A failed renewal fails
+  the node before launch. Declared keys
+  and endpoints reach OpenCode through native provider configuration. An owned plugin removes
+  `opencode_session_move` from the tool registry so a managed session keeps its assigned working
+  directory. Rename and `execute` stay available. The same plugin verifies each declared request of the
+  selected provider in `http.request` and `experimental.ws.handshake` and stops it on another
+  auth-like header, a missing or wrong canonical header, or a URL outside the normalized
+  declared endpoint; the node then fails with a conflict message that names headers, never
+  values. Arbitrary native custom transport code remains trusted executable code and may
+  replace HTTP behavior. Owned plugins write a load marker after registering their hooks; a
+  successful turn whose owned plugin did not load fails. OpenCode sends model requests even when
+  a plugin fails to load, so each lane starts with an unavailable model ID specific to its private
+  home. After registering the hooks, the plugin switches to the authored model at prompt time.
+  OpenCode then applies its normal model selection and variant handling. Managed sessions disable
+  automatic titles so title generation cannot send a separate model request before the prompt.
+  Set a new session's title to its node name unless the caller supplied one. Keep the title on resume.
+  A declared `COPILOT_GITHUB_TOKEN` reaches OpenCode's GitHub Copilot integration, which sends
+  it unchanged as a bearer token on every Copilot route; without one, local GitHub lanes use
+  the native Copilot login.
   Local OpenCode keeps native permissions and adds no `--auto`: native configuration inspection
   starts background dependency work, so use the shared unavailable-inspection fallback without a
   probe, custom policy parser or cache-lock management. Contained OpenCode adds `--auto` in its
-  disposable capsule. Active Memory installs a separate native plugin alongside user plugins.
-  Explicit `OPENCODE_PURE=true` conflicts with declared authentication because it disables the
-  required provider overlay. Per-node `--pure` overrides are reserved because they disable
-  runtime-owned authentication and Active Memory plugins.
+  disposable capsule. Active Memory installs a separate owned plugin alongside user plugins.
+  `--standalone`, `--server` and `--worktree`/`-w` are runtime-owned and cannot be overridden
+  per node.
   Hermes uses its installed canonical executable's interpreter and native `AIAgent`/configuration
   factories in a private process, without starting or attaching its shared gateway. A scoped import
   hook preserves native startup; `--version --help` fails closed if that hook is unavailable.
@@ -438,7 +463,7 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   Caller-selected remote backends retain native containment guarantees. Native token deltas remain visible; unreported
   auxiliary or child work marks totals incomplete. Active Memory attaches native model-facing
   notices after tool-result bookkeeping, preserving native transforms and durable messages.
-- The four core harnesses publish native tool calls/completions through
+- The five core harnesses publish native tool calls/completions through
   `harnesses::adapters::core::tool_activity` into existing durable text logs and node transcripts.
   Each complete entry, including identity/status framing and truncation markers, is at most 8 KiB
   with head/tail excerpts. Redact decoded strings before JSON rendering and serialized payloads
@@ -566,7 +591,8 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
 - Provider access defaults are materialized from the authored runtime at the execution-placement
   boundary. Omitted connections remain omitted in author-owned local profiles. Local Codex/OpenAI,
   Claude/Anthropic, Copilot/GitHub and its OpenAI/Anthropic/OpenRouter BYOK lanes, Pi/Anthropic,
-  Pi/OpenAI, Pi/GitHub, and native-local contributed lanes reuse native login state
+  Pi/OpenAI, Pi/GitHub, Pi/Google, Antigravity/Google, and native-local contributed lanes reuse
+  native login state
   without inventing a connection requirement; contained placements and non-native lanes add only their canonical
   missing requirements. Explicit
   compatible authored fields always win. Hosts use
@@ -749,7 +775,12 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   Maintained implementations live in `source_code/adapters/core`; contributed implementations
   live in `source_code/adapters/contributed`. Git is shared transport; forge adapters supply review,
   checks, and merge behavior through the existing delivery nodes and opaque repository/review IDs.
-  GitHub and GitLab are maintained forges. `SourceForgeIdentity.baseUrl` is a canonical credential-free
+  GitHub and GitLab are maintained forges. Self-hosted Forgejo 16.0.0 or newer is the
+  contributed adapter `source.forgejo`. Internal registry composition passes the selected provider
+  separately from the public registration context. Forgejo builds its delivery authority and
+  HTTP client only when selected, and reads `FORGEJO_TOKEN` from the delivery connection. GitLab
+  and Forgejo share adapter-private `forge_http` and `review_body` helpers.
+  `SourceForgeIdentity.baseUrl` is a canonical credential-free
   HTTPS web base, including an optional installation path prefix. Review/merge identity must match
   the Git remote before credential resolution. GitHub Enterprise Server requires 3.22.2 or newer;
   GitLab requires 19.5.1 or newer. Adapters check versions and refuse older or unknown servers.
@@ -841,8 +872,8 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   Targets advertise comment delivery and
   task resolution through separate versioned discovery extensions.
 - `builtin.request.wait@1` is a host-run verifier with the fixed wait contract and a fieldless
-  `request` binding. It permits seq/choice/loop placement, one attempt and no instructions or
-  timeout; par/map ancestry and stack profiles refuse it. Exactly one RFC 3339 `dueAt` or integer
+  `request` binding. It permits placement in sequences, choices, loops, parallel branches and mapped items,
+  with one attempt and no instructions or timeout. Stack profiles exclude it. Exactly one RFC 3339 `dueAt` or integer
   `durationMs` determines its deadline, bounded to 30 days. Wall-clock checks occur at least once
   per minute. Local/direct hosts wait in place by default. A host-only in-place threshold or a
   suspension request defers a wait until due, without a successful node outcome or Active Memory
@@ -857,7 +888,7 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   `builtin.request.ask@1` uses the same host-owned binding with required string input `text`,
   authored signals and a flat scalar-record output. Request nodes in one graph may declare
   different signals and outputs: admission resolves this worker per node, and every other worker
-  reference keeps one contract per graph. It always suspends with reason `request`,
+  reference keeps one contract per graph. It parks its execution,
   carrying its question, contract, identity and deadline, and permits the same placements and no
   stack profiles. Fresh submissions require workspace checkpoints; local successors may keep
   snapshots disabled after explicit discard because their ledger retains request continuation
@@ -871,13 +902,22 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   valid answers unchanged and defer file errors until that check, retaining the file diagnostic
   and any controller refusal other than that of the placeholder's shape. A second answer names the existing
   successor. Request, answer and expiry vectors retain full content through show and inheritance;
-  bounded list summaries omit text, schemas and answers. Inbox reads project only each run's own
-  request vectors, never apply expiry, and exclude continued or stopped runs from pending pages.
+  bounded list summaries omit text, schemas and answers. Inbox reads resolve the selected request vector by ID, including inherited open questions,
+  and never apply expiry. Pending pages follow current parts only and include running branches.
+  An unpinned addressed answer follows its request through a sibling's handoff. Native and hosted
+  conflicts identify the new head with `currentPartId`, or require successor preflight with
+  `reason: suspended_continuation_required`. Preparation retries have a 30-second window and
+  retain staged inputs for a later retry if the outcome is uncertain.
+  Hosted workspace storage restores the complete seed on every allocation attempt via `prepare`.
+  Startup recovery of a quiesced branch uses `reopen` to preserve the part's workspace bytes while
+  the controller supplies committed history and vectors.
   Inbox show preserves the original request and successor link while the successor starts,
   until its answer or expiry vector is readable.
   Pending inbox pages use the durable suspension's request projection, apply cursors before reads,
   and stop after one lookahead row without scanning vector histories.
-  Discovery adds `request_ask` (`openengine.request-ask/v1`); hosted inbox routes live in the separate
+  Discovery adds `request_ask` (`openengine.request-ask/v1`). The optional `request_ids` marker
+  (`openengine.request-ids/v1`) advertises request selection and the `includeRequestIds` inbox list
+  option. Legacy lists retain their single suspended request and original row shape. Hosted inbox routes live in the separate
   `hosted_inbox` (`openengine.hosted-inbox/v1`) extension. Host-owned storage has an independent,
   default-off request opt-in beside suspension. Direct and local controllers enable requests.
   Profile storage checks authored ask/wait workers against their own markers before access tokens.
@@ -927,7 +967,8 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   keep an external binding catalog. `openengine.worker.builtin/v1` is reserved for native
   in-process workers. No portable external binding currently ships; do not reintroduce retired
   worker profiles.
-- Shared provider process code owns streamed-turn exchange and settlement for Claude and Pi,
+- Shared provider process code owns streamed-turn exchange and settlement for Claude, Pi and
+  Antigravity,
   including cancellation, token usage, and confirmed cleanup. Process evidence distinguishes
   incomplete input, failed completion, and stderr-only diagnostics. Incomplete input fails that
   attempt and cannot itself authorize continuation; each native transcript retains its documented
@@ -935,7 +976,8 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   across event/stream boundaries, and emits bounded UTF-8 records.
   Retry/error progress lines for Claude, Codex and Pi include native causes, redact before
   shortening to `LIVE_LINE_BYTES`, and leave terminal diagnostics and continuation policy intact.
-  `HarnessProcessEnvironment` owns the minimal nonsecret environment for Claude and Pi in local and hosted composition.
+  `HarnessProcessEnvironment` owns the minimal nonsecret environment for Claude, Pi and
+  Antigravity in local and hosted composition.
   `inputTokens` means uncached input; input, output, cache reads and cache writes are disjoint.
   Adapters normalize native counters before publication: Codex subtracts cache reads and writes
   after its resumed-session delta while retaining native baselines; Copilot subtracts both per call.
@@ -985,7 +1027,7 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
 - Pi drives one `pi --mode json` process per turn, with the node prompt on stdin so a large input
   payload can never exceed the platform argument limit. Model identifiers stay caller-owned and Pi
   owns their resolution. Its provider lanes are `anthropic`, `openai`, `openrouter`, `bedrock`,
-  `github`, and `gateway`; the gateway lane synthesizes a private `models.json` that registers its own Pi provider
+  `github`, `google`, and `gateway`; the gateway lane synthesizes a private `models.json` that registers its own Pi provider
   against the caller's base URL and references the declared key by interpolation, so no secret enters
   the file and no Zeroshot-owned model catalog exists. It registers its own provider rather than
   retargeting a built-in one because Pi honors `api`, `apiKey`, and `baseUrl` on a registered
@@ -1019,11 +1061,32 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   success and exit status alone is insufficient. Pi exposes no response-schema flag, so the Pi lane
   carries the machine-readable provider schema in the prompt rather than the `NodeResponseContract`
   object, and correction turns restate that same schema so the retries converge. The schema dialect
-  follows the lane's wire protocol: the `anthropic`, `bedrock`, and `github` lanes and a gateway
+  follows the lane's wire protocol: the `anthropic`, `bedrock`, `github`, and `google` lanes and a gateway
   `anthropic-messages` protocol use the neutral schema, while the `openai` and `openrouter` lanes
   and the gateway `openai-responses`/`openai-completions` protocols use OpenAI strict mode; a
   gateway lane must name its protocol through `GATEWAY_API`. Local validation remains authoritative
   and corrections stay bounded to two turns.
+- Antigravity drives one `agy` process per turn with stream-json on both pipes and continues a
+  node session with `--conversation`. Its one lane is `google`: local runs keep the native sign-in
+  and settings, and a declared `GEMINI_API_KEY` selects the Gemini API through the session-only
+  `--settings` key `modelProvider`, joined with a caller's inline settings object and never
+  written to `~/.gemini`. Antigravity loads hooks only from user and project configuration, and a
+  directory added with `--add-dir` contributes its own hooks and can become the working directory
+  of its commands, so the adapter installs no hook and reserves `--add-dir`. It reads tool calls
+  from the event stream and writes a steer, or the tool-call lessons of a turn as one message, to
+  stdin. Antigravity takes a message when the turn in progress ends, as a further turn; the last
+  result of the process is the answer. A native subagent reports neither its tool calls nor its
+  usage, so its turn's total is incomplete. A turn that ends at a call Antigravity denied fails
+  without another attempt. `--settings` and `--dangerously-skip-permissions` outrank saved
+  settings, so the local permission default reads the user's `settings.json` and grants
+  everything only when it sets no `toolPermission`, `agentMode` or ask rule; never grant it over
+  any of them. Deny rules and the terminal sandbox keep applying under the grant. A structured
+  answer counts only for the turn that called the `finish` tool: Antigravity repeats the
+  conversation's last one in later results. A conversation Antigravity no longer has is
+  `session_lost`. Antigravity reads `-name` and `--name` alike, so both
+  spellings of a runtime-owned option are reserved. Every launch sets
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true`, so no turn replaces the executable its run checked;
+  contained runs use the private session home.
 - Copilot uses the pinned CLI's headless JSON-RPC protocol 3 and caller-owned model IDs. Its
   `github` lane retains native login; explicit OpenAI, Anthropic and OpenRouter lanes use native
   BYOK; gateway selects its native API explicitly. Bedrock uses native BYOK Responses with the
@@ -1082,8 +1145,8 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   Truncated version output remains available only for classification; omit it from diagnostics so
   credentials crossing the byte limit cannot escape exact-match redaction, including Claude's first-turn check.
   Unknown versions fail closed. Minimums are Claude 2.1.310, Codex 0.155.0, Copilot 1.0.70,
-  Pi 1.4.0 and Hermes 0.22.5. Hermes 0.22.6 is the exclusive upper bound because native agent cleanup
-  is incompatible; all other upper bounds remain open. OpenCode has no range until the version 2 port.
+  Pi 1.4.0, Antigravity 1.5.20, Hermes 0.22.5 and OpenCode 2.4.0. Hermes 0.22.6 is the exclusive upper bound because native agent cleanup
+  is incompatible; all other upper bounds remain open.
   Contained Claude sets `DISABLE_AUTOUPDATER=1` after environment merges to preserve image pins.
 - Claude reads its adapter registration's range before each run's first model turn, running the
   selected executable with `--version` through that turn's launch path and environment. One `--print` process can write several results while background subagents or
@@ -1267,6 +1330,16 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   Allocators declare retained-ledger suspension only when their stores publish nothing; those
   local/direct ledgers keep accepting suspended steers for their successor.
   Continuation restores no file locally or on a direct target and accepts no discard flag. Checkpoint IDs never become filesystem paths.
+  A parked branch retains its outer replay boundary, execution identity, request ID or absolute
+  timer deadline in the forward continuation. Once all runnable work drains, suspension publishes
+  this history and the current workspace. An addressed answer settles one occurrence, either
+  in the active controller or in a successor. Pending branches release execution capacity while
+  still occupying their map item. Group entry remains the selectable rewind point.
+  After controller loss, a fully parked frontier can finish its interrupted suspension. Verify
+  quiescence from the durable reducer history and hold the workspace through publication. A
+  private forward snapshot receipt binds the captured workspace to the exact continuation so
+  an interrupted publication reuses the same bytes. A live file answer owns the branch turn
+  through input materialization and durable settlement even if its client disconnects.
   The reducer owns boundaries: an outer parallel or mapped group is one unit across all nested work
   and dispatch waves. The supervisor captures only after all live executions and cleanup have settled;
   read-only boundaries reuse bytes. Local/direct storage normalizes Git into a temporary private
@@ -1287,8 +1360,9 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   with the same Restic paths across checkpoints, never inside execution seeds, ledgers or workspace
   exports. A complete conversation (identifier, files and Codex cumulative usage baseline) is capped
   at 1 GiB; capture/restore failures use a new conversation and a node-naming system log. Pending
-  restored conversations survive checkpoints before their next turn. Adapters own filename selection
-  and relocation; shared code bounds copies, rejects unsafe names and restores only those files.
+  restored conversations survive checkpoints before their next turn. The admitted adapter checks
+  whether it still accepts the saved format before those files can reach another checkpoint.
+  Adapters own filename selection and relocation. Shared code bounds copies and rejects unsafe names.
   Pi's relocation writes a restored session's header line again with the successor workspace,
   inside the private stage, because Pi finds a session ID only among the sessions of its working
   directory; a first line that is no such header fails the restore.
@@ -1751,7 +1825,11 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   tokenless request. Keep signed URLs private and strip terminal controls before feedback.
 - GitHub API permission, schema, and policy failures are delivery execution errors, never candidate
   repair. Authentication rejection remains an explicit refusal. Review synchronization retries only
-  explicitly transient failures and bounded visibility races. A broken reply during bound PR metadata
+  explicitly transient failures and bounded visibility races. Policy, PR, ref, head update and target
+  queue refusals retain the operation and failed condition through existing bounded error context
+  without changing outcome or retry classification. Report field names rather than untrusted values;
+  redact any dynamic detail before bounding it. Saved publication context aids diagnostics but never proves delivery.
+  A broken reply during bound PR metadata
   synchronization retries from an exact PR and head read. A repeated matching title and body skip the edit. Only typed CI/feedback/conflict outcomes, Git command failures, or
   verified repository/workspace reconciliation may request an agent repair.
 - The built-in `software-change` graph has one `worker` inside its ten-round loop for initial
@@ -2515,7 +2593,20 @@ python -m mkdocs build --strict
 
 ## Explicit file publication
 
-- `PayloadType::Filepath` validates regular files/folders under the execution workspace through the
+- The Python SDK delegates file transfer/cleanup to its native CLI and preserves JSON receipts;
+  workspace options stay on run submission. Shared UI `filepath` schemas/publication editors
+  preserve native graph fields. Publication bindings participate in the existing scoped run-input
+  rename/removal traversal. Saved environment `seeds` are host-resolved submission selections,
+  never `runtime.environment`. Embedded `init.files` opts into `openengine.workspace-files/v1`:
+  request attachments use a separate request-authorized metadata reader and file actions carry
+  a nested `selection` through the existing host bridge. Do not infer byte URLs or filesystem
+  authority from metadata. Standalone/status-only viewers do not synthesize request attachment
+  reads. The portable `startup::python_file_workflows::` fixture exercises the public example
+  through the CLI on native CI lanes without a provider account and validates the documented runtime
+  unchanged before substituting deterministic workers. No MCP/skill publication changes.
+
+- `PayloadType::Filepath` validates regular files/folders under the execution workspace or its
+  host-accepted input roots through the
   shared response correction path. Plain strings have no filesystem effect; ordinary results never
   publish files. Request verifiers and `succeed` nodes own optional literal/typed-binding `artifacts`.
   Only executed requests and outer graph success publish; profile success only continues its caller.
@@ -2528,7 +2619,9 @@ python -m mkdocs build --strict
   generic runtime-loss settlement, using existing checkpoint authority and no replacement agents
   or credential resolution. Allocator checkpoint preparation and committed-publication recovery
   stay together in `native_v2_hosting/allocator/workspace.rs`. Recovery reuses the receipt even
-  after workspace loss. The catalog retains
+  after workspace loss. A host can supply `ManagedPublicationStore` in
+  `ProductionHostingConfig.file_store`. Capture and receipt lookup share the authenticated
+  store. Direct targets use the disk adapter. The catalog retains
   request-vs-final access context for reads and pins. Final references live in result metadata;
   request attachments are omitted from ordinary status/vector views and retained in the inbox.
   Managed file receipts retain the producing part’s file address in logical and exact reads. A
@@ -2671,4 +2764,55 @@ python -m mkdocs build --strict
   bounds include separators and the envelope.
   A complete mutation already handed to a
   blocking worker drains to a durable result; retry its operation key after a lost response.
-- File commands add no MCP tool, run input, worker artifact field or shared skill change.
+- Explicit filepath submissions and answers share `native_v2_files::inputs` admission, independent
+  of workspace seeds and placement. Local strings select paths relative to the invoking directory;
+  resolve parent-relative sources only when acquiring a new pin, after link checks, so accepted
+  retries do not depend on the original path still existing.
+  Remote callers use typed authorized target selections or private `file stage` handles. Every
+  accepted file/folder has its own immutable pin, including local sources inside an in-place folder.
+  Key/run manifests bind identity and host-generated private pin nonces before pin changes; retries
+  keep the original paths and bytes. Answer replays require the exact successor and resolved
+  recovery-lineage owner; submission retries may retain the first admitted run ID. Caller-chosen
+  upload identities never alias accepted pins.
+  Hosting adapters that retain staged sources can export an owner's active staged input bindings
+  with a private workspace snapshot. Importing them into a fresh capsule preserves each submission
+  key and JSON pointer, acquires independent pins, and reconstructs the same relative mutable paths
+  under its new owner. A non-staged source fails export without disclosing private paths.
+  External workspace storage prepares and releases file inputs for the physical capsule, including
+  live answers. A restored delivery ID identifies its delivery effects independently of file ownership.
+  Upload handles expire separately and release only temporary upload pins, never accepted inputs.
+  Reject upload/internal-pin identity collisions before managed pin reuse or staging, including
+  workspace seeds; refused managed cleanup preserves the independent upload.
+  Release refused uploads even when no accepted-input manifest exists yet. Upload reclamation
+  follows declared filepath fields using the admission schema traversal, including on refusals
+  and replays; ordinary scalar records never grant upload-release authority. Answers use the
+  stored request's output schema, including CLI refusals before resume dispatch, and unavailable
+  request metadata grants no cleanup authority. Named-target preflight refusals use the same schema
+  traversal and the authenticated file route to release only caller-owned temporary uploads; accepted
+  pins remain independently owned.
+- Mutable input trees live outside the checkout under a recovery-lineage location exposed as
+  `ZEROSHOT_INPUTS` to startup and executions. Project/export absolute input locations even when target
+  storage is relative. Apply the host input location after authored preparation variables/connections;
+  keep controller-state identity unchanged. Host-selected roots extend response filepath authority;
+  record canonical response-authority roots through validated host-owned ancestry without opening
+  mutable input roots for reading before startup repairs them. Refuse redirected ancestry without
+  changing controller-state path identity. Arbitrary host paths and redirected roots remain refused.
+  Restic snapshots include these trees
+  separately even in Git mode, and external `HostedWorkspaceStorage` receives `file_inputs` for the
+  same capture/restore contract. Original pins rebuild checkpoint-free restarts. Requests retain the
+  existing checkpoint policy and host-clock, single-successor winner transaction; only the accepted
+  answer is normalized into successor history. Failures/suspension/local checkpoint discard retain
+  inputs; success, final recovery disposal and confirmed admission refusals release only their owners.
+  Hosted cleanup retains the writer UID lease while any transferred input directory is missing.
+  A refused live answer clears its tracked directory only after the matching claim actually removes it.
+  Input deletion uses validated parent directory capabilities, including on checkpoint replacement;
+  redirected lineage/data ancestors cannot select external files. Confined deletion restores directory
+  read/write/search permissions (Windows read-only attributes) before enumeration through confined
+  no-follow capabilities, including for mode `000` directories; never repair
+  permissions through links or file aliases. Hosted cleanup reclaims every
+  transferred input root for the controller before releasing its writer UID lease. Reconstructed
+  force-stop releases inputs for in-place placements as well as managed workspaces.
+  Answer rollback stays under admission ownership and requires the newly frozen manifest's private
+  claim; validation refusals and manifest replays never acquire authority to release prior inputs.
+  Publication/library retention stays independent. Scalar-only local runs do not create input state.
+- File commands and file inputs add no MCP tool or shared skill change.

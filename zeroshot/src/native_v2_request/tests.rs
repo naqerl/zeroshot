@@ -25,7 +25,7 @@ fn deadline_precedes_shape_and_is_strict() {
     for selection in [
         valid,
         answer(json!({"kind":"answer","signals":{},"output":null})),
-        RunResumeFrom::Expiry {},
+        RunResumeFrom::Expiry { request_id: None },
     ] {
         assert_eq!(
             resolve(
@@ -34,13 +34,13 @@ fn deadline_precedes_shape_and_is_strict() {
                 UnixTimestampMillis::new(2000).assert_value()
             )
             .assert_value(),
-            RequestResolution::Expiry {}
+            RequestResolution::Expiry { request_id: None }
         );
     }
     assert!(
         resolve(
             &suspension(),
-            Some(&RunResumeFrom::Expiry {}),
+            Some(&RunResumeFrom::Expiry { request_id: None }),
             UnixTimestampMillis::new(1999).assert_value()
         )
         .is_err()
@@ -89,4 +89,51 @@ fn invalid_answers_name_the_offending_path() {
         .unwrap_err();
         assert!(error.contains(path), "{error}");
     }
+}
+
+#[test]
+fn filepath_answers_share_required_field_and_expiry_validation() {
+    let mut suspension = suspension();
+    let RunSuspension::Request { request, .. } = &mut suspension else {
+        unreachable!()
+    };
+    request.output = serde_json::from_value(json!({"kind":"record","fields":{
+        "data":{"required":true,"type":{"kind":"filepath"}},
+        "optional":{"required":false,"type":{"kind":"filepath"}}
+    }}))
+    .unwrap();
+    let signals = json!({"decision":"approved"});
+    for data in [
+        json!("local.csv"),
+        json!({"kind":"staged","runId":"upload","operation":"upload"}),
+        json!({"kind":"target","selection":{"address":{"scope":{"kind":"user"},"path":"data.csv"},"member":""}}),
+    ] {
+        let from = answer(json!({"kind":"answer","signals":signals,"output":{"data":data}}));
+        assert!(
+            resolve(
+                &suspension,
+                Some(&from),
+                UnixTimestampMillis::new(1999).unwrap()
+            )
+            .is_ok()
+        );
+    }
+    let missing = answer(json!({"kind":"answer","signals":signals,"output":{}}));
+    assert!(
+        resolve(
+            &suspension,
+            Some(&missing),
+            UnixTimestampMillis::new(1999).unwrap()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        resolve(
+            &suspension,
+            Some(&missing),
+            UnixTimestampMillis::new(2000).unwrap()
+        )
+        .unwrap(),
+        RequestResolution::Expiry { request_id: None }
+    );
 }

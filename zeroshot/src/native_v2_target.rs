@@ -195,6 +195,18 @@ where
 {
     type Transport = D::Transport;
 
+    async fn release_staged_uploads(
+        &self,
+        name: &str,
+        uploads: &[zeroshot_engine::native_v2_files::FilePin],
+    ) -> Result<(), NativeV2CliError> {
+        let target = self.target(name)?;
+        self.authority
+            .release_staged_uploads(&target, uploads)
+            .await
+            .map_err(|error| self.authority.redact_error(error).into_cli(&target))
+    }
+
     async fn review_cache_namespace(
         &self,
         name: &str,
@@ -739,6 +751,16 @@ where
         params: &RunResumeParams,
     ) -> Result<(), NativeV2CliError> {
         let target = self.direct_recovery_target(name)?;
+        // A live answer operates under the existing run's authority. No successor receives
+        // credentials or an entry in the client-side recovery authorization registry.
+        if params.is_live_answer() {
+            if params.has_successor_configuration() {
+                return Err(cli_target_error(
+                    TargetConnectorError::RecoveryAuthorizationMismatch,
+                ));
+            }
+            return Ok(());
+        }
         let mut trusted = self
             .registry
             .recovery_authorization_with_source(&target.id, &params.part_id)

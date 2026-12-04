@@ -1,5 +1,6 @@
 import { humanize, type PersonRequest } from './run-history';
 import type { PendingHandoff } from './run-story';
+import { RequestAttachments } from './PublishedFiles';
 
 /** The run lists' date and time format, local time; another year is named. */
 const dateTime = new Intl.DateTimeFormat(undefined, {
@@ -53,7 +54,7 @@ export type RequestContext = {
   /** The question is unresolved at the selected position. */
   waiting: boolean;
   pendingHandoff?: PendingHandoff;
-  /** The current run is suspended for this question; its deadline is checked below. */
+  /** This question belongs to the current part and can receive an answer. */
   answerable?: boolean;
   /** Wall clock at the head, recorded time in replay, or unknown on untimed history. */
   now?: number;
@@ -108,6 +109,7 @@ export function PersonRequestView({
   return (
     <div className="person-request">
       <blockquote>{request.text}</blockquote>
+      <RequestAttachments requestId={request.id} runId={request.runId ?? runId} />
       {fields.length > 0 && (
         <div className="request-options">
           {fields.map(([field, labels]) => (
@@ -144,7 +146,10 @@ export function PersonRequestView({
         context.now !== undefined &&
         context.now < request.expiresAt && (
           <p className="request-hint">
-            Answer with <code>zeroshot answer {runId} --input answer.json</code>
+            Answer with{' '}
+            <code>
+              zeroshot answer {runId} --request-id {request.id} --input answer.json
+            </code>
           </p>
         )}
     </div>

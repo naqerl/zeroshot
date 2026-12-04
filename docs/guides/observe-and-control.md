@@ -217,9 +217,9 @@ Successful terminal results keep their existing representation.
 
 ## Resume event and log streams
 
-Codex, Claude, Copilot and Pi record native tool calls and completions in both logs and node
-transcripts by default, including tool identity, available call IDs, arguments, reported status
-and result excerpts. Missing status remains unknown. Known credentials are redacted before each
+Codex, Claude, Copilot, Pi and Antigravity record native tool calls and completions in both logs
+and node transcripts by default, including tool identity, available call IDs, arguments, reported
+status and result excerpts. Missing status remains unknown. Known credentials are redacted before each
 entry is shortened. Each complete call entry and each completion entry is limited to 8 KiB,
 including its header and any visible truncation marker; large payloads retain their head and tail.
 Intermediate cumulative updates are omitted. These limits apply only to logs, so storage grows
@@ -470,7 +470,8 @@ Python follows the same rule. A timeout or task cancellation detaches observatio
 ## Suspend and continue
 
 `zeroshot suspend RUN_ID` records a soft stop and returns the current status immediately.
-Running nodes finish, including the whole outer parallel or mapped group. At the next checkpoint,
+Running nodes finish. A parallel or mapped group can also stop with branches parked at waits
+or human requests once its runnable work drains. At the next checkpoint,
 status becomes `suspended`, with `reason`, `node` and `createdAt`. The controller exits and releases
 the workspace lock. A graph that finishes first keeps its ordinary result. Running status includes
 `suspendRequested` after the request. Suspension requires workspace checkpoints.
@@ -509,12 +510,16 @@ accept `--target NAME` where `openengine.run-vectors/v1` is advertised.
 
 ## Human requests
 
-A request suspends with reason `request` and carries its text, answer shape and `expiresAt` in
-status. Read `zeroshot inbox list` (paged with `--after` and `--limit`) or `zeroshot inbox show RUN_ID`,
-then use `zeroshot answer RUN_ID --input answer.json`. The file contains `signals` and `output`.
-The answer starts one successor on the retained workspace. Ordinary `resume` refuses requests.
+A human request pauses its branch. Other branches and map items can keep working or ask their
+own questions. When every active branch is waiting, the run can suspend. Use
+`zeroshot inbox list` to see the pending questions and their request IDs. Inspect a question with
+`zeroshot inbox show RUN_ID --request-id ID` and answer it with
+`zeroshot answer RUN_ID --request-id ID --input answer.json`. The file contains `signals` and
+`output`. An answer to a suspended run starts a successor on the retained workspace. An answer
+to a running branch takes effect in the current part. For a single suspended request, the
+request ID is optional.
 Deadlines default to 7 days and accept at most 30 days. A late answer starts the author's `timeout`
-route and exits 1 naming its successor. Reads never apply expiry. Add `--target NAME` for a target
+route and exits 1 naming the part that handled it. Reads never apply expiry. Add `--target NAME` for a target
 that advertises `openengine.request-ask/v1`. See [Ask a person](ask-a-person.md).
 
 In the browser, a request step shows its question and allowed answers. While the run waits, the
@@ -553,9 +558,10 @@ With the default standing mode, every eligible agent conversation, including rev
 at its next tool call or in its next prompt, whichever comes first. It cannot revise a tool call
 already issued. At a tool call the steer arrives as a user message of its own on Claude Code,
 Copilot, Pi and OpenCode: the harness hands it to the model after the tool call in progress and
-keeps it in the conversation. Codex receives the steer with native hook context. Hermes appends
-it as a plugin notice to the retained tool message. A steer of any permitted size arrives whole.
-On Claude Code, a message sent while a subagent works reaches the node's own conversation when
+keeps it in the conversation. Antigravity takes the message when the turn in progress has ended
+and answers it in a further turn. Codex receives the steer with native hook context. Hermes
+appends it as a plugin notice to the retained tool message. A steer of any permitted size arrives
+whole. On Claude Code, a message sent while a subagent works reaches the node's own conversation when
 the subagent returns. A message the harness never shows in the conversation is not counted as
 received, and the steer is delivered with that conversation's next prompt instead. A steer that
 reached a conversation is not delivered to it a second time, in either mode. A small model can
