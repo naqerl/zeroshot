@@ -113,6 +113,9 @@ fn sqlite_failure(point: FailurePoint) -> RunLedgerError {
         system_error: None,
         available_bytes: (!matches!(point, FailurePoint::OutputWithoutSpaceMeasurement))
             .then_some(0),
+        volume_mount_point: None,
+        volume_total_bytes: None,
+        occupants: Vec::new(),
     })
 }
 
@@ -418,7 +421,7 @@ impl FailureHarness {
             .diagnostics
             .first()
             .assert_value_with("operator diagnostic");
-        assert_eq!(diagnostic.code, "runtime_failed");
+        assert_eq!(diagnostic.code, "storage_failed");
         assert_eq!(diagnostic.operation, "supervisor.drive");
         assert!(
             diagnostic
@@ -435,7 +438,12 @@ impl FailureHarness {
             .snapshot(&self.before.run_id);
         assert_eq!(diagnostics.diagnostics.len(), 2);
         let diagnostic = diagnostics.diagnostics.assert_at(1);
-        assert_eq!(diagnostic.code, "runtime_failed");
+        let expected = if expected_error.contains("run ledger SQLite storage failed") {
+            "storage_failed"
+        } else {
+            "runtime_failed"
+        };
+        assert_eq!(diagnostic.code, expected);
         assert_eq!(diagnostic.operation, "supervisor.fail_runtime");
         assert!(diagnostic.stderr.contains(expected_error));
         self.assert_exported_diagnostic(diagnostic);
@@ -648,6 +656,31 @@ async fn permanent_storage_failure_preserves_status_and_reports_stream_completen
             }
         }
     }
+}
+
+#[tokio::test]
+async fn storage_failure_publishes_retained_ref_without_the_ledger() {
+    let harness = FailureHarness::new(FailurePoint::Output, true, false).await;
+    harness
+        .cleanup
+        .salvage_with("refs/zeroshot/runs/run-platform-test");
+    harness.release_fault();
+    let status = harness.failed().await;
+    let RunStatus::Finished { metadata, .. } = status.status else {
+        panic!("storage failure did not remain terminal");
+    };
+    assert_eq!(
+        metadata.salvaged_ref.as_deref(),
+        Some("refs/zeroshot/runs/run-platform-test")
+    );
+    let retained = harness.retained().await;
+    assert!(
+        !retained
+            .events
+            .iter()
+            .any(|stored| matches!(&stored.event, RunEvent::WorkspaceSalvaged { .. }))
+    );
+    harness.assert_storage_diagnostic();
 }
 
 #[tokio::test]
@@ -936,7 +969,7 @@ async fn confirmed_failure_is_observable_while_terminal_persistence_is_blocked()
             RunStatus::Finished {
                 terminal_result: TerminalResult::Failed { ref reason, .. },
                 ..
-            } if reason.as_str() == "runtime_failed"
+            } if reason.as_str() == "storage_failed"
         ));
         assert_eq!(status.at_cursor, harness.before.at_cursor);
         harness.assert_storage_diagnostic();

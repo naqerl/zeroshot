@@ -659,6 +659,10 @@ fn local_lanes(
     let environment =
         LocalHarnessEnvironment::new(token_file::provider_environment(native_environment));
     let search_path = local_search_path(&environment);
+    let cache = runtime_home.join("cache");
+    for path in [cache.clone(), cache.join("cargo"), cache.join("target")] {
+        prepare_private_directory(&path).map_err(|_| LocalCompositionError::Storage)?;
+    }
     let registry = HarnessRegistry::local();
     admitted
         .runtime
@@ -674,7 +678,16 @@ fn local_lanes(
                     executable,
                     prefix_arguments: Vec::new(),
                     search_path: search_path.clone(),
-                    base_environment: BTreeMap::new(),
+                    base_environment: BTreeMap::from([
+                        (
+                            "CARGO_HOME".to_owned(),
+                            cache.join("cargo").to_string_lossy().into_owned(),
+                        ),
+                        (
+                            "CARGO_TARGET_DIR".to_owned(),
+                            cache.join("target").to_string_lossy().into_owned(),
+                        ),
+                    ]),
                     host: HarnessHost::Local {
                         home: current_user_home(&environment),
                         environment: environment.clone(),

@@ -279,7 +279,8 @@ impl ControlReplay {
             | RunEvent::SafeLog { .. }
             | RunEvent::TokenUsageObserved { .. }
             | RunEvent::RunTokenUsageObserved { .. }
-            | RunEvent::PrimaryGraphCompleted { .. } => Ok(()),
+            | RunEvent::PrimaryGraphCompleted { .. }
+            | RunEvent::WorkspaceSalvaged { .. } => Ok(()),
             RunEvent::ForceStopRequested | RunEvent::Terminal { .. } => self.stop_pending(None),
             _ if self.snapshot.force_stop_requested => Ok(()),
             _ if self.snapshot.phase == RunPhase::Running => self.reduce(),

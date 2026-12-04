@@ -80,6 +80,16 @@ test('confirmed runtime failure settles current status without changing the repl
   assert.equal(rewind.terminal, undefined);
 });
 
+test('a storage failure keeps its own terminal reason through history', () => {
+  const storageFailure = { ...failure, reason: 'storage_failed' } as const;
+  const page = { ...failedPage(), runtimeFailure: storageFailure };
+  const detail = finishRunHistory(running(), events(), page);
+  assert.deepEqual(detail.terminal, { status: 'failed', reason: 'storage_failed' });
+  assert.deepEqual(detail.runtimeFailure, storageFailure);
+  assert.equal(readRunDetail(detail, detail.runId), detail);
+  assert.deepEqual(appendHistory(events(), page), events());
+});
+
 test('a current failure reason survives a drained page without a terminal event', () => {
   const failed = finishRunHistory(running(), events(), failedPage());
   const reloaded = finishRunHistory(failed, events(), { headCursor: 'v2:3' });

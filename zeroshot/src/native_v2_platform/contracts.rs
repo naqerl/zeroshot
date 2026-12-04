@@ -73,6 +73,11 @@ impl CapsuleDestroyed {
 
 #[async_trait]
 pub trait CapsuleCleanup: Send + Sync {
+    /// Publishes the run-scoped retention ref before destroying the workspace.
+    async fn salvage(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
     async fn destroy_or_confirm_absent(
         &self,
         exit: RunRuntimeExit,

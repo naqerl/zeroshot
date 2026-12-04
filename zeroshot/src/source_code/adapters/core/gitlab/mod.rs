@@ -249,6 +249,17 @@ impl SourceDeliveryAuthority for GitLabDeliveryAuthority {
             .await
     }
 
+    async fn push_retention_ref(
+        &self,
+        request: &SourceRetentionRefRequest,
+        credential: SourceDeliveryCredential<'_>,
+    ) -> Result<(), SourceDeliveryError> {
+        self.project(&request.target.repository, credential).await?;
+        self.git()?
+            .push_ref(&request.reference, &request.revision, credential)
+            .await
+    }
+
     async fn open_or_update_review(
         &self,
         request: &SourceReviewRequest,
