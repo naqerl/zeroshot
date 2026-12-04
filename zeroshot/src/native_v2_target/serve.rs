@@ -191,6 +191,9 @@ async fn prepare_target(
             .bootstrap_key_file
             .is_none()
             .then(zeroshot_engine::native_v2_hosting::host_run_sizes),
+        // A `--bootstrap-key-file` server is the hosted private-capsule shape; only the
+        // single-tenant direct-target mode executes script bindings itself.
+        allow_script_bindings: config.bootstrap_key_file.is_none(),
         memory_storage: Some(config.storage.join("active-memory").join("lessons.sqlite3")),
         storage_root: config.storage.clone(),
         operator_diagnostic_output: output,

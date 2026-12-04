@@ -791,3 +791,42 @@ fn request_marker_is_an_independent_exact_discovery_capability() {
         assert!(serde_json::from_value::<TargetDiscoveryDocument>(value).is_err());
     }
 }
+
+#[test]
+fn script_bindings_discovery_is_additive_strict_and_optional() {
+    let original = TargetDiscoveryDocument::direct(TargetAuthentication::None);
+    assert!(original.extensions.script_bindings.is_none());
+    assert!(
+        serde_json::to_value(&original)
+            .assert_value()
+            .pointer("/extensions/script_bindings")
+            .is_none()
+    );
+    let advertised = original.with_script_bindings();
+    assert!(!advertised.extensions.is_empty());
+    let wire = serde_json::to_value(&advertised).assert_value();
+    assert_eq!(
+        wire["extensions"]["script_bindings"],
+        serde_json::json!({"kind": SCRIPT_BINDINGS_KIND})
+    );
+    assert_eq!(
+        serde_json::from_value::<TargetDiscoveryDocument>(wire).assert_value(),
+        advertised
+    );
+
+    let future: TargetDiscoveryExtensions = serde_json::from_value(serde_json::json!({
+        "script_bindings": {"kind": "openengine.script-bindings/v2"},
+        "unrecognized_extension": {"kind": "future/v1", "more": true}
+    }))
+    .assert_value();
+    assert_eq!(
+        future.script_bindings.assert_value().kind,
+        "openengine.script-bindings/v2"
+    );
+    assert!(
+        serde_json::from_value::<TargetDiscoveryExtensions>(serde_json::json!({
+            "script_bindings": {"kind": SCRIPT_BINDINGS_KIND, "placements": ["direct"]}
+        }))
+        .is_err()
+    );
+}

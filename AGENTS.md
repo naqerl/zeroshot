@@ -509,8 +509,11 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   Its portable signal/history regression stays in the `tool_activity` suite selected by macOS CI.
   The local adapter in `native_v2_candidate::script` uses the shared process runner, bounded JSON stdin/stdout,
   authoritative output validation, connection redaction and confirmed process-tree cleanup. It does
-  not invoke a shell or inherit ambient provider keys. Local-only placement is enforced both before
-  remote submission and at candidate construction. Keep service lifecycle outside the runtime.
+  not invoke a shell or inherit ambient provider keys. A single-tenant direct target advertises
+  `openengine.script-bindings/v1`, relaxes its admission validator and builds candidates with
+  `CandidatePlacement::SingleTenant`; hosted targets and `--bootstrap-key-file` capsules advertise
+  nothing and keep the client check, admission refusal and `ScriptLocalOnly` at candidate
+  construction. Keep service lifecycle outside the runtime.
 - A `decision` runtime binding runs one TypeSafe-compatible System One Choice request on an
   existing verifier, without a harness, tools, host context, or Active Memory. The verifier's
   instructions supply its question and its single signal supplies the options, excluding the

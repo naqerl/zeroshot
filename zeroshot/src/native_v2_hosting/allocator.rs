@@ -28,6 +28,7 @@ use tokio::sync::{Mutex, watch};
 use crate::execution::process::{HostedProcessIdentity, HostedProcessPool, HostedProcessScope};
 use crate::native_v2_candidate::{
     NativeV2CandidateConfig, NativeV2CandidateCommentDelivery, build_hosted_native_v2_candidate,
+    build_single_tenant_native_v2_candidate,
 };
 use crate::native_v2_capsule::{
     CapsuleFilesystem, CapsuleFilesystemSpec, NativeCapsuleNodeEndpoint, RemoteCapsuleNodeRunner,
@@ -457,17 +458,18 @@ impl ProductionCapsuleAllocator {
             .ok()
             .and_then(|memory| memory.as_ref())
             .map(|memory| memory.hooks.clone());
-        let candidate = build_hosted_native_v2_candidate(
-            request.admitted,
-            NativeV2CandidateConfig {
-                active_memory: hooks,
-                comment_delivery,
-                lanes: self.lanes(request.admitted, &filesystem, active_process_pool)?,
-                workspace: filesystem.workspace.clone(),
-                delivery,
-            },
-            trusted,
-        )
+        let candidate_config = NativeV2CandidateConfig {
+            active_memory: hooks,
+            comment_delivery,
+            lanes: self.lanes(request.admitted, &filesystem, active_process_pool)?,
+            workspace: filesystem.workspace.clone(),
+            delivery,
+        };
+        let candidate = if self.config.allow_script_bindings {
+            build_single_tenant_native_v2_candidate(request.admitted, candidate_config, trusted)
+        } else {
+            build_hosted_native_v2_candidate(request.admitted, candidate_config, trusted)
+        }
         .map_err(|_| CapsuleAllocationUnavailable::Runtime)?;
         let roots = self
             .config

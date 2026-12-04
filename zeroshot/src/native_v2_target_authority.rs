@@ -156,6 +156,11 @@ pub trait TargetControllerFactory: Send + Sync {
         false
     }
 
+    /// Reports whether this host executes instruction-free `script` nodes itself.
+    fn supports_script_bindings(&self) -> bool {
+        false
+    }
+
     async fn create(&self) -> Result<Arc<NativeV2PlatformController>, TargetAuthorityError>;
 
     async fn submit(
@@ -275,6 +280,10 @@ impl NativeV2TargetAuthority {
 
     fn supports_git_transport(&self) -> bool {
         self.factory.supports_git_transport()
+    }
+
+    fn supports_script_bindings(&self) -> bool {
+        self.factory.supports_script_bindings()
     }
 
     /// Reads only an existing controller. History must never trigger reconciliation or recovery.

@@ -391,6 +391,7 @@ pub(crate) fn live_hosting_config(root: &TempRoot, lane: LiveLane) -> Production
         file_store: None,
         suspension: None,
         request_ask: false,
+        allow_script_bindings: false,
         agent_context: None,
         run_sizes: Some(zeroshot_engine::native_v2_hosting::host_run_sizes()),
         memory_storage: None,

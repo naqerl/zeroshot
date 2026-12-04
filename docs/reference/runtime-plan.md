@@ -122,8 +122,10 @@ Fields belonging to another kind are rejected.
 ### `script`
 
 A script binding executes a caller-owned program on an existing `step` or `verifier`, using the
-node's typed input and output. The node must omit `instructions`. Script bindings are local only.
-Named targets and contained placements reject script bindings.
+node's typed input and output. The node must omit `instructions`. Script bindings run on a local
+run and on a single-tenant direct target that advertises `openengine.script-bindings/v1`, because
+that target executes the graph on the operator's own machine. Hosted targets and contained capsules
+reject script bindings.
 
 ```json
 { "kind": "script", "command": ["python3", "retrieve.py"], "connections": {} }

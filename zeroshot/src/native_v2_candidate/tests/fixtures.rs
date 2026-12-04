@@ -315,3 +315,77 @@ pub(super) async fn wait_for_terminal(
 }
 
 use openengine_cluster_testkit::assertions::{AssertValue};
+
+pub(super) async fn admitted_script() -> AdmittedRun {
+    let submission = serde_json::from_value(json!({
+        "title": "Script candidate",
+        "graph": {
+            "profile": "openengine.graph.full/v1",
+            "initialInput": {"kind": "null"},
+            "policy": {"policy": "policy.native-v2@1", "default": "deny"},
+            "root": {
+                "kind": "seq",
+                "name": "root",
+                "state": {"kind": "null"},
+                "children": [
+                    {
+                        "kind": "step",
+                        "name": "work",
+                        "worker": "app.work@1",
+                        "input": {"kind": "null"},
+                        "output": {"kind": "null"},
+                        "inputBindings": [],
+                        "writeBindings": [],
+                        "timeoutMs": 1000,
+                        "attempts": 1
+                    },
+                    {
+                        "kind": "succeed",
+                        "name": "done",
+                        "output": {"kind": "null"},
+                        "bindings": []
+                    }
+                ],
+                "promotedStatePaths": []
+            }
+        },
+        "initialInput": null,
+        "runtime": {
+            "harness": "codex",
+            "provider": "openai",
+            "size": "medium",
+            "nodes": {
+                "work": {"kind": "script", "command": ["python3", "-c", "print(1)"]}
+            }
+        },
+        "source": {
+            "repository": "acme/project",
+            "branch": "main",
+            "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "submissionKey": "candidate-script"
+    }))
+    .assert_value_with("script submission");
+    NativeV2Admission
+        .admit(submission)
+        .await
+        .assert_value_with("admitted script run")
+}
+
+pub(super) fn script_candidate_config(
+    admitted: &AdmittedRun,
+    repository: &TempRepository,
+) -> NativeV2CandidateConfig {
+    NativeV2CandidateConfig {
+        active_memory: None,
+        comment_delivery: None,
+        lanes: admitted
+            .runtime
+            .lanes()
+            .into_iter()
+            .map(|lane| harness_config(lane, repository))
+            .collect(),
+        workspace: repository.workspace.clone(),
+        delivery: None,
+    }
+}

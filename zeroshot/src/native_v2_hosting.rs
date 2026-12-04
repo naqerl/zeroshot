@@ -131,6 +131,9 @@ pub struct ProductionHostingConfig {
     pub suspension: Option<crate::native_v2_wait::WaitPolicy>,
     /// Enables human requests for host-owned storage, independently from wait suspension.
     pub request_ask: bool,
+    /// Single-tenant direct targets execute instruction-free `script` nodes themselves. Hosted
+    /// capsules keep the placement refusal and never advertise the capability.
+    pub allow_script_bindings: bool,
     /// Optional private delivery authority installed by the host, never selected by run input.
     pub delivery_validation: Option<Arc<dyn HostedDeliveryValidationFactory>>,
     pub storage_root: PathBuf,
@@ -310,6 +313,10 @@ impl TargetControllerFactory for ProductionTargetControllerFactory {
         true
     }
 
+    fn supports_script_bindings(&self) -> bool {
+        self.config.allow_script_bindings
+    }
+
     async fn create(&self) -> Result<Arc<NativeV2PlatformController>, TargetAuthorityError> {
         self.create_controller()
             .await
@@ -353,6 +360,7 @@ impl ProductionTargetControllerFactory {
         prepare_contained_submission(
             &mut request.submission,
             self.supports_workspace_checkpoint_opt_out(),
+            self.config.allow_script_bindings,
         )?;
         Ok(())
     }
@@ -569,10 +577,15 @@ impl ProductionTargetControllerFactory {
 fn prepare_contained_submission(
     submission: &mut openengine_cluster_protocol::RunSubmission,
     workspace_checkpoint_opt_out: bool,
+    allow_script_bindings: bool,
 ) -> Result<(), TargetAuthorityError> {
     crate::native_v2_admission::validate_target_environment(submission.environment.as_ref())
         .map_err(|error| TargetAuthorityError::invalid(error.to_string()))?;
-    validate_contained_runtime(&submission.runtime, workspace_checkpoint_opt_out)?;
+    validate_contained_runtime(
+        &submission.runtime,
+        workspace_checkpoint_opt_out,
+        allow_script_bindings,
+    )?;
     crate::native_v2_admission::validate_workspace_mode(
         submission.workspace.as_ref(),
         &submission.graph,
@@ -605,18 +618,21 @@ fn prepare_contained_submission(
 fn validate_contained_runtime(
     runtime: &RuntimePlan,
     workspace_checkpoint_opt_out: bool,
+    allow_script_bindings: bool,
 ) -> Result<(), TargetAuthorityError> {
     if !runtime.workspace_checkpoints && !workspace_checkpoint_opt_out {
         return Err(TargetAuthorityError::invalid(
             "this target does not support disabling workspace checkpoints",
         ));
     }
-    if runtime.nodes().values().any(|binding| {
-        matches!(
-            binding,
-            openengine_cluster_protocol::NodeRuntimeBinding::Script { .. }
-        )
-    }) {
+    if !allow_script_bindings
+        && runtime.nodes().values().any(|binding| {
+            matches!(
+                binding,
+                openengine_cluster_protocol::NodeRuntimeBinding::Script { .. }
+            )
+        })
+    {
         return Err(TargetAuthorityError::invalid(
             "script bindings currently require local execution",
         ));
@@ -629,6 +645,7 @@ fn validate_contained_runtime(
 pub(crate) fn prepare_contained_resume_runtime(
     runtime: &mut openengine_cluster_protocol::RunResumeRuntime,
     workspace_checkpoint_opt_out: bool,
+    allow_script_bindings: bool,
 ) -> Result<(), TargetAuthorityError> {
     let plan = match runtime {
         openengine_cluster_protocol::RunResumeRuntime::Exact { runtime } => runtime.clone(),
@@ -636,7 +653,7 @@ pub(crate) fn prepare_contained_resume_runtime(
             runtime.clone().into_runtime_plan(Default::default())
         }
     };
-    validate_contained_runtime(&plan, workspace_checkpoint_opt_out)?;
+    validate_contained_runtime(&plan, workspace_checkpoint_opt_out, allow_script_bindings)?;
     crate::native_v2_runtime_config::materialize_access(runtime, ProviderAccessPlacement::Contained)
         .map_err(|error| TargetAuthorityError::invalid(error.to_string()))
 }
@@ -775,6 +792,7 @@ impl Default for ProductionHostingConfig {
             workspace_checkpoint_opt_out: false,
             suspension: None,
             request_ask: false,
+            allow_script_bindings: false,
             delivery_validation: None,
             storage_root: PathBuf::from("/var/lib/zeroshot/native-v2"),
             copilot_executable: PathBuf::from("/usr/local/bin/copilot"),

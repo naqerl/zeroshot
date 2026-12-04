@@ -663,9 +663,10 @@ fn require_runtime_capabilities(
             binding,
             openengine_cluster_protocol::NodeRuntimeBinding::Script { .. }
         )
-    }) {
+    }) && !controller.script_bindings
+    {
         return Err(authority_error(
-            "script bindings currently require local execution",
+            "target does not advertise openengine.script-bindings/v1",
         ));
     }
     if runtime.nodes().values().any(|binding| {
