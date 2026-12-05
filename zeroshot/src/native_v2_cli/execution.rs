@@ -19,6 +19,8 @@ mod answer;
 use answer::execute_answer;
 #[path = "execution/attach.rs"]
 mod attach;
+#[path = "execution/build_cache.rs"]
+pub(crate) mod build_cache;
 #[path = "execution/connections.rs"]
 mod connections;
 #[path = "execution/context.rs"]

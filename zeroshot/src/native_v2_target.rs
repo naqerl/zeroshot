@@ -304,6 +304,18 @@ where
             .map_err(|error| self.authority.redact_error(error).into_cli(&target))
     }
 
+    async fn shared_paths(
+        &self,
+        name: &str,
+    ) -> Result<Option<openengine_cluster_protocol::TargetSharedPathsDiscovery>, NativeV2CliError>
+    {
+        let target = self.target(name)?;
+        self.authority
+            .shared_paths(&target)
+            .await
+            .map_err(|error| self.authority.redact_error(error).into_cli(&target))
+    }
+
     async fn default_resource_scope(
         &self,
         name: &str,

@@ -159,6 +159,15 @@ impl TargetControlAuthority for TargetHttpControlAuthority {
             .ok_or_else(|| authority_error("target does not advertise run sizes"))
     }
 
+    async fn shared_paths(
+        &self,
+        target: &TargetRecord,
+    ) -> Result<Option<openengine_cluster_protocol::TargetSharedPathsDiscovery>, TargetAuthorityError>
+    {
+        let (controller, _) = self.controller_access(target).await?;
+        Ok(controller.shared_paths)
+    }
+
     async fn forget(&self, target: &TargetRecord) -> Result<(), TargetAuthorityError> {
         if matches!(target.access, TargetAccess::Direct) {
             return Ok(());

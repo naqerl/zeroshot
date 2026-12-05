@@ -420,7 +420,9 @@ impl NativeV2Supervisor {
             return Ok(None);
         }
         let mut stored = self.load().await?;
-        logging::record_run_version(self.ledger.as_ref(), &mut stored).await?;
+        let admitted_runtime = stored.admitted.runtime.clone();
+        logging::record_run_version(self.ledger.as_ref(), &mut stored, Some(&admitted_runtime))
+            .await?;
         if stored.snapshot.terminal.is_none()
             && let Some(reason) = self
                 .postmortem

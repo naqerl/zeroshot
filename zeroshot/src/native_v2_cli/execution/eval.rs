@@ -765,6 +765,8 @@ where
             validate_only: false,
             submission_key: Some(submission_key(identity, attempt)),
             forward_github_token: false,
+            build_cache: Default::default(),
+            cold_nodes: Vec::new(),
             workspace: None,
         };
         let submission = {

@@ -11,10 +11,17 @@ use serde::{Deserialize, Serialize};
 
 mod problem;
 mod run_sizes;
+mod shared_paths;
 
 pub use run_sizes::{
     MAX_RUN_SIZE_DESCRIPTION_BYTES, MAX_TARGET_RUN_SIZES, RUN_SIZES_KIND, RunSizeDescriptor,
     TargetRunSizesDiscovery,
+};
+
+pub use shared_paths::{
+    MAX_SHARED_PATHS, MAX_SHARED_PATH_ROOT_BYTES, SHARED_PATH_TOOLCHAINS, SHARED_PATHS_KIND,
+    SharedPath, SharedPathAdmission, SharedPathClientReport, SharedPathHostReport, SharedPathScope,
+    SharedPathToolchain, TargetSharedPathsDiscovery, shared_path_tool_names, shared_path_variables,
 };
 
 pub use problem::{
@@ -780,6 +787,12 @@ pub struct TargetDiscoveryExtensions {
         deserialize_with = "run_sizes::deserialize_catalog"
     )]
     pub run_size_catalog: Option<TargetRunSizesDiscovery>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "shared_paths::deserialize_shared_paths"
+    )]
+    pub shared_paths: Option<TargetSharedPathsDiscovery>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_models: Option<TargetDecisionModelsDiscovery>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -842,6 +855,7 @@ impl TargetDiscoveryExtensions {
             && self.saved_profile_imports.is_none()
             && self.runtime_harnesses.is_none()
             && self.run_size_catalog.is_none()
+            && self.shared_paths.is_none()
             && self.decision_models.is_none()
             && self.run_workspaces.is_none()
             && self.git_transport.is_none()
@@ -872,6 +886,13 @@ impl TargetDiscoveryDocument {
     #[must_use]
     pub fn with_run_sizes(mut self, catalog: TargetRunSizesDiscovery) -> Self {
         self.extensions.run_size_catalog = Some(catalog);
+        self
+    }
+
+    /// Advertises absolute directories this target has made durable for the run.
+    #[must_use]
+    pub fn with_shared_paths(mut self, paths: TargetSharedPathsDiscovery) -> Self {
+        self.extensions.shared_paths = Some(paths);
         self
     }
 

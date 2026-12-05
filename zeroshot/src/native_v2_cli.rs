@@ -160,6 +160,13 @@ pub enum LocalWorktreeBase {
     Remote,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BuildCacheMode {
+    #[default]
+    Shared,
+    Cold,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunCommand {
     pub controller: local::LocalControllerMode,
@@ -180,6 +187,8 @@ pub struct RunCommand {
     pub submission_key: Option<IdempotencyKey>,
     /// Send the caller's `GH_TOKEN` with a named-target submission.
     pub forward_github_token: bool,
+    pub build_cache: BuildCacheMode,
+    pub cold_nodes: Vec<openengine_cluster_protocol::NodeName>,
     pub workspace: Option<openengine_cluster_protocol::RunWorkspace>,
 }
 
@@ -785,6 +794,15 @@ pub trait NativeV2CliBackend: Send + Sync {
         Err(NativeV2CliError::Target(
             "target does not advertise run sizes".to_owned(),
         ))
+    }
+
+    /// Durable directories the selected host advertises. Absent means the run stays cold.
+    async fn target_shared_paths(
+        &self,
+        _target: Option<&str>,
+    ) -> Result<Option<openengine_cluster_protocol::TargetSharedPathsDiscovery>, NativeV2CliError>
+    {
+        Ok(None)
     }
 
     /// A secret-free namespace separating retry snapshots by execution authority.

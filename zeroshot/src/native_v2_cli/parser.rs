@@ -868,6 +868,14 @@ struct RunArgs {
     #[arg(long, requires = "target")]
     forward_gh_token: bool,
 
+    /// Point cargo, go and npm at the target's durable repository path.
+    #[arg(long, value_parser = ["shared", "cold"], default_value = "shared", value_name = "MODE")]
+    build_cache: String,
+
+    /// Launch this node without the shared-path variables. Repeatable.
+    #[arg(long, value_name = "NAME")]
+    cold_node: Vec<String>,
+
     #[command(flatten)]
     delivery: DeliveryArgs,
 }

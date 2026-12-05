@@ -60,6 +60,17 @@ impl ResolvedEnvironment {
         self
     }
 
+    pub(crate) fn without_variables(mut self, names: &BTreeSet<EnvironmentVariableName>) -> Self {
+        if names.is_empty() {
+            return self;
+        }
+        let values = Arc::make_mut(&mut self.values);
+        for name in names {
+            values.remove(name);
+        }
+        self
+    }
+
     #[must_use]
     pub fn get(&self, name: &EnvironmentVariableName) -> Option<&str> {
         self.values.get(name).map(String::as_str)

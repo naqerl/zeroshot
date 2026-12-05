@@ -93,6 +93,11 @@ async fn acp_cancelled_before_drive_keeps_its_first_version_record() {
             first.record.message.as_str(),
             concat!("Zeroshot version: ", env!("CARGO_PKG_VERSION"))
         );
+        let build_cache = logs.recv().await.assert_value().assert_value();
+        assert_eq!(
+            build_cache.record.message.as_str(),
+            "Build cache: off reason=not-advertised"
+        );
         let failure = logs.recv().await.assert_value().assert_value();
         assert_eq!(failure.record.message.as_str(), "Run failed: force_stopped");
         assert!(logs.recv().await.assert_value().is_none());

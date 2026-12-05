@@ -80,6 +80,60 @@ Official local builds include contributed adapters; Platform and the default tar
 only core adapters. See [Harness adapters](../project/harness-adapters.md) for availability and
 provider support.
 
+## Shared paths
+
+A host may advertise absolute directories it has made durable for this run through
+`extensions.shared_paths`. The marker is additive on any current discovery kind: older clients
+ignore unknown extension keys, and an optional extension must not be gated on the repository's
+current target/hosted wire versions. Do not add fields to the discovery kind or another marker.
+
+```json
+{
+  "shared_paths": {
+    "kind": "openengine.shared-paths/v1",
+    "paths": [
+      {
+        "scope": "repository",
+        "root": "/var/cache/zeroshot/repository",
+        "quotaBytes": 8589934592
+      }
+    ]
+  }
+}
+```
+
+`TargetSharedPathsDiscovery` and `SharedPath` are the authoritative Rust types. At most four paths
+are accepted, scopes are unique, and an unknown scope is ignored. `root` is an absolute path of at
+most 1024 bytes with no control characters, whitespace, `//` or `..` segment and is not `/`. It must
+be byte-identical across every discovery response of one target: cargo bakes absolute paths into
+its fingerprints, so a changed root is a cold cache. A malformed marker degrades to "nothing
+durable"; unlike workspace recovery it never fails a run, because it only changes speed.
+
+The host creates the directory, makes it writable by the run's user before the first node, and
+owns durability, quota and eviction. Eviction is LRU across scopes and independent of run
+retention, so `zeroshot cleanup` is not the only reclaim path. Over quota, unavailable, torn down
+or otherwise unhonoured means the run proceeds cold with a `reason=`; no node fails. The root sits
+outside the workspace, `TMPDIR`, seeds, checkpoints and export; nothing durable enters a delivered
+tree.
+
+The client turns one `repository` path into `CARGO_TARGET_DIR=$root/cargo-target`,
+`GOCACHE=$root/go-build` and `npm_config_cache=$root/npm-cache` as declared environment variables.
+The toolchains create those subdirectories; the host creates none. `CARGO_HOME` stays out of v1
+because it holds executable configuration and registry tokens, which would put toolchain knowledge
+in platform code. The host appends one system safe-log record at preparation:
+
+```text
+Shared path: repository warm previousBytes=1073741824 lastUsed=2026-08-01T12:00:00Z
+Shared path: repository cold reason=quota
+```
+
+One target directory per scope is shared by every node of a run and by concurrent runs of the same
+repository. Cargo holds an exclusive target-directory lock for a whole build, so a second build
+waits and then runs; go and npm caches tolerate concurrent use. Different trees are never confused:
+cargo identifies path packages by absolute source path and registry packages by lockfile checksum.
+Two nodes editing one workspace is a pre-existing race on the files themselves, cache-neutral.
+Warmth and size are host observations; the client reports which toolchains it pointed at the path.
+
 ## File workspaces
 
 Targets supporting source-free execution advertise

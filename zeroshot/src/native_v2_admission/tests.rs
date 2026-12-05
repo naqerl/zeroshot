@@ -1,3 +1,4 @@
+use openengine_cluster_testkit::assertions::AssertError;
 use openengine_cluster_testkit::fixture::run_size;
 use super::*;
 use crate::native_v2_contract::{
@@ -782,3 +783,39 @@ mod requests;
 mod context;
 #[path = "tests/networks.rs"]
 mod networks_tests;
+
+#[tokio::test]
+async fn cold_node_names_must_exist_in_the_admitted_runtime() {
+    let graph: GraphSpec = serde_json::from_value(json!({
+        "profile":"openengine.graph.full/v1",
+        "initialInput":{"kind":"null"},
+        "policy":{"policy":"policy.native-v2@1","default":"deny"},
+        "root":{"kind":"step","name":"work","worker":"builtin.agent.step@1",
+            "instructions":"Do the work.","input":{"kind":"null"},"output":{"kind":"null"},
+            "inputBindings":[],"writeBindings":[],"timeoutMs":1000,"attempts":1}
+    }))
+    .assert_value();
+    let runtime = serde_json::from_value(json!({
+        "harness":"codex","provider":"openai","coldNodes":["missing"],
+        "nodes":{"work":{"kind":"agent","model":"gpt-5"}}
+    }))
+    .assert_value();
+    let intent = RunSubmissionIntent {
+        title: RunTitle::new("cold node").assert_value(),
+        graph,
+        initial_input: Value::Null,
+        runtime,
+        environment: None,
+        workspace: None,
+        branch: None,
+        submission_key: IdempotencyKey::new("cold-node").assert_value(),
+    };
+    let error = NativeV2Admission
+        .validate_intent(&intent, DeliveryPolicy::Optional)
+        .await
+        .assert_error();
+    assert!(matches!(
+        error,
+        NativeV2AdmissionError::InvalidRuntime(detail) if detail.contains("missing")
+    ));
+}

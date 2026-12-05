@@ -70,6 +70,7 @@ pub(super) struct ControllerDescriptor {
     pub(super) saved_profile_imports: bool,
     pub(super) runtime_harnesses: Option<Vec<openengine_cluster_protocol::RuntimeLane>>,
     pub(super) run_sizes: Option<openengine_cluster_protocol::TargetRunSizesDiscovery>,
+    pub(super) shared_paths: Option<openengine_cluster_protocol::TargetSharedPathsDiscovery>,
     pub(super) request_wait: bool,
     pub(super) request_ask: bool,
     pub(super) request_ids: bool,
@@ -111,6 +112,18 @@ pub(super) fn build_controller_descriptor(
                 .validate()
                 .map_err(|error| authority_error(error.to_string()))?;
             Ok::<_, TargetAuthorityError>(catalog.clone())
+        })
+        .transpose()?;
+    let shared_paths = wire
+        .extensions
+        .shared_paths
+        .as_ref()
+        .filter(|paths| paths.kind == openengine_cluster_protocol::SHARED_PATHS_KIND)
+        .map(|paths| {
+            paths
+                .validate()
+                .map_err(|error| authority_error(error.to_string()))?;
+            Ok::<_, TargetAuthorityError>(paths.clone())
         })
         .transpose()?;
     let run_workspaces = wire
@@ -174,6 +187,7 @@ pub(super) fn build_controller_descriptor(
         ),
         runtime_harnesses,
         run_sizes,
+        shared_paths,
         request_ids: wire
             .extensions
             .request_ids
