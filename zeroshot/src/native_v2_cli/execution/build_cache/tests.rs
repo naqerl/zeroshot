@@ -311,3 +311,48 @@ fn unavailable_root_after_replacement_removes_the_old_export() {
         Some("unavailable")
     );
 }
+
+#[test]
+fn same_root_runtime_replacement_restores_admission_and_cold_nodes() {
+    let mut submission = retained_submission();
+    let old_admission = SharedPathAdmission::shared(
+        "/old/repository",
+        [
+            name("CARGO_TARGET_DIR"),
+            name("GOCACHE"),
+            name("npm_config_cache"),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    submission.environment = Some(RuntimeEnvironment {
+        variables: old_cache_variables(),
+        ..RuntimeEnvironment::default()
+    });
+    // A replacement runtime starts without sharedPath or coldNodes.
+    *submission.runtime.shared_path_mut() = None;
+    let cold_nodes = [NodeName::new("verify").expect("node")]
+        .into_iter()
+        .collect();
+
+    reconcile_resume(
+        &mut submission,
+        Some("/old/repository"),
+        Some(&old_admission),
+        Some(&cold_nodes),
+    )
+    .expect("reconcile");
+
+    assert_eq!(submission.runtime.shared_path(), Some(&old_admission));
+    assert_eq!(submission.runtime.cold_nodes(), &cold_nodes);
+    assert_eq!(
+        submission
+            .environment
+            .as_ref()
+            .expect("environment")
+            .variables
+            .get(&name("CARGO_TARGET_DIR"))
+            .map(String::as_str),
+        Some("/old/repository/cargo-target")
+    );
+}

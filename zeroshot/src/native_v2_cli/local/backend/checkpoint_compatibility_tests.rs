@@ -663,3 +663,101 @@ async fn resume_runtime_replacement_reapplies_the_local_shared_path() {
         Some(current_root)
     );
 }
+
+#[tokio::test]
+async fn same_root_runtime_replacement_keeps_the_admission_and_cold_node() {
+    use crate::native_v2_candidate::test_support::{full_graph, success_node};
+    use openengine_cluster_protocol::{
+        EnvironmentVariableName, NodeName, RunResumeRuntime, RuntimeEnvironment,
+        SharedPathAdmission,
+    };
+    use serde_json::json;
+
+    let root = TestDirectory::new("resume-shared-path-same-root");
+    let backend = LocalCliBackend::new(
+        root.child("state"),
+        PathBuf::from("zeroshot"),
+        root.path().to_owned(),
+        PathBuf::from("git"),
+    );
+    let mut recovery = recovery(&root, false);
+    std::fs::create_dir(&recovery.workspace).assert_value();
+    recovery.submission.graph = full_graph(vec![
+        json!({
+            "kind":"step", "name":"worker", "worker":"agent.work@1",
+            "instructions":"Continue the work.",
+            "input":{"kind":"null"}, "output":{"kind":"null"},
+            "inputBindings":[], "writeBindings":[], "timeoutMs":1000, "attempts":1
+        }),
+        success_node(),
+    ]);
+    let name = |value: &str| EnvironmentVariableName::new(value).assert_value();
+    let current_root = root.child("state").join("shared-paths").join("repository");
+    let current_root = current_root.to_str().assert_value().to_owned();
+    let variables = [
+        name("CARGO_TARGET_DIR"),
+        name("GOCACHE"),
+        name("npm_config_cache"),
+    ];
+    recovery.submission.runtime.shared_path = Some(SharedPathAdmission::shared(
+        current_root.clone(),
+        variables.iter().cloned().collect(),
+    ));
+    recovery
+        .submission
+        .runtime
+        .cold_nodes_mut()
+        .insert(NodeName::new("worker").assert_value());
+    recovery.submission.environment = Some(RuntimeEnvironment {
+        variables: BTreeMap::from([
+            (
+                name("CARGO_TARGET_DIR"),
+                format!("{current_root}/cargo-target"),
+            ),
+            (name("GOCACHE"), format!("{current_root}/go-build")),
+            (
+                name("npm_config_cache"),
+                format!("{current_root}/npm-cache"),
+            ),
+        ]),
+        ..RuntimeEnvironment::default()
+    });
+    let replacement: RunResumeRuntime = serde_json::from_value(json!({
+        "kind":"uniform", "runtime":{
+            "harness":"codex", "provider":"openai", "model":"corrected-model",
+            "workspaceCheckpoints":false
+        }
+    }))
+    .assert_value();
+    let mut request = params(None);
+    request.runtime = Some(replacement);
+    backend.create_run_storage(&request.run_id).assert_value();
+    backend
+        .write_recovery_document(&request.run_id, &recovery)
+        .assert_value();
+
+    let prepared = backend
+        .prepare_successor(&request, &recovery)
+        .await
+        .assert_value();
+    assert_eq!(
+        prepared
+            .submission
+            .runtime
+            .shared_path()
+            .and_then(|admission| admission.root.as_deref()),
+        Some(current_root.as_str())
+    );
+    let worker = NodeName::new("worker").assert_value();
+    assert!(prepared.submission.runtime.cold_nodes().contains(&worker));
+    let resolved = prepared
+        .environment
+        .resolve_for_node(&worker, &prepared.submission.runtime.nodes()[&worker])
+        .await
+        .assert_value();
+    assert!(
+        resolved
+            .get(&EnvironmentVariableName::new("CARGO_TARGET_DIR").assert_value())
+            .is_none()
+    );
+}

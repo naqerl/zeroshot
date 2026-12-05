@@ -148,6 +148,12 @@ pub(crate) fn reconcile_resume(
         return Ok(());
     };
     if advertised_root == Some(old_root) {
+        // A runtime replacement may have dropped both fields even though the environment
+        // still exports the predecessor's variables. Restore the exact prior admission.
+        *submission.runtime.shared_path_mut() = Some(admission.clone());
+        if let Some(cold_nodes) = previous_cold_nodes {
+            *submission.runtime.cold_nodes_mut() = cold_nodes.clone();
+        }
         return Ok(());
     }
     if let Some(environment) = &mut submission.environment {
