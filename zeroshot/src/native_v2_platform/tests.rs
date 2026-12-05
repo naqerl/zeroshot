@@ -254,6 +254,7 @@ struct FakeCleanup {
     exits: StdMutex<Vec<RunRuntimeExit>>,
     terminal_seen: StdMutex<Vec<bool>>,
     salvage: StdMutex<Option<String>>,
+    order: StdMutex<Vec<&'static str>>,
     failures_remaining: AtomicUsize,
 }
 
@@ -264,8 +265,16 @@ impl FakeCleanup {
             exits: StdMutex::new(Vec::new()),
             terminal_seen: StdMutex::new(Vec::new()),
             salvage: StdMutex::new(None),
+            order: StdMutex::new(Vec::new()),
             failures_remaining: AtomicUsize::new(0),
         }
+    }
+
+    fn order(&self) -> Vec<&'static str> {
+        self.order
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn fail_next(&self) {
@@ -294,6 +303,10 @@ impl FakeCleanup {
 #[async_trait]
 impl CapsuleCleanup for FakeCleanup {
     async fn salvage(&self) -> Result<Option<String>, String> {
+        self.order
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push("salvage");
         Ok(self
             .salvage
             .lock()
@@ -305,6 +318,10 @@ impl CapsuleCleanup for FakeCleanup {
         &self,
         exit: RunRuntimeExit,
     ) -> Result<CapsuleDestroyed, CapsuleCleanupUnavailable> {
+        self.order
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push("destroy");
         let terminal_seen = match self.ledger.list().await {
             Ok(runs) => {
                 let Some(run) = runs.first() else {

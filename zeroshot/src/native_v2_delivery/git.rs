@@ -273,6 +273,25 @@ impl SystemGit {
         Ok(())
     }
 
+    /// Reads the configured URL of one native remote without resolving credentials.
+    pub(crate) async fn remote_url(
+        &self,
+        workspace: &Path,
+        remote: &str,
+    ) -> Result<String, GitError> {
+        let output = self
+            .require_success(
+                workspace,
+                &["config", "--get", &format!("remote.{remote}.url")],
+            )
+            .await?;
+        let url = output.stdout().trim();
+        if url.is_empty() || url.len() > 4096 || output.stdout_truncated() {
+            return Err(GitError::InvalidRevision);
+        }
+        Ok(url.to_owned())
+    }
+
     /// Reads the exact current commit without requiring an idle merge state.
     pub(crate) async fn head_commit(&self, workspace: &Path) -> Result<String, GitError> {
         let head = self

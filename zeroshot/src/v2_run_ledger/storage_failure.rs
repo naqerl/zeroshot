@@ -18,8 +18,6 @@ pub struct StorageEvidence {
     pub occupants: Vec<StorageOccupant>,
 }
 
-/// The smallest documented platform size for a workspace-wide Rust build.
-const MINIMUM_RUST_RUN_SIZE: (&str, u64) = ("xl", 256);
 const RUN_SIZES: [(&str, u64); 5] = [
     ("medium", 64),
     ("large", 128),
@@ -66,27 +64,55 @@ impl SqliteStorageError {
     }
 
     fn exhausted(&self) -> bool {
-        self.code.code == rusqlite::ffi::ErrorCode::DiskFull
-            || self.available_bytes == Some(0)
+        self.available_bytes == Some(0)
             || self.system_error.is_some_and(|code| {
                 io::Error::from_raw_os_error(code).kind() == io::ErrorKind::StorageFull
             })
+            || (self.code.code == rusqlite::ffi::ErrorCode::DiskFull
+                && self.available_bytes.is_none())
     }
 
-    /// The next documented catalog size that offers more disk than this volume.
-    fn remedy(&self) -> Option<(&'static str, u64)> {
-        let total = self.volume_total_bytes.unwrap_or(0);
-        let minimum = RUN_SIZES
-            .iter()
-            .position(|(id, _)| *id == MINIMUM_RUST_RUN_SIZE.0)
-            .unwrap_or(0);
-        RUN_SIZES
-            .iter()
-            .skip(minimum)
-            .copied()
-            .find(|(_, disk_gib)| disk_gib.saturating_mul(1024 * 1024 * 1024) > total)
-            .or_else(|| RUN_SIZES.last().copied())
+    /// A refused write on a volume that still reports free bytes is not exhaustion.
+    fn refused_with_free_space(&self) -> bool {
+        self.code.code == rusqlite::ffi::ErrorCode::DiskFull
+            && self.available_bytes.is_some_and(|bytes| bytes > 0)
     }
+
+    /// The smallest documented size whose disk is at least twice the measured need.
+    fn remedy(&self) -> Option<RunSizeRemedy> {
+        let total = self.volume_total_bytes?;
+        let occupied = self
+            .occupants
+            .iter()
+            .fold(0_u64, |sum, occupant| sum.saturating_add(occupant.bytes));
+        let need = occupied.max(total).saturating_mul(2);
+        let mut remedy = None;
+        for (index, (id, disk_gib)) in RUN_SIZES.iter().enumerate() {
+            let disk_bytes = disk_gib.saturating_mul(1024 * 1024 * 1024);
+            if disk_bytes >= need {
+                remedy = Some(RunSizeRemedy {
+                    id,
+                    disk_gib: *disk_gib,
+                    beyond_catalog: false,
+                });
+                break;
+            }
+            if index + 1 == RUN_SIZES.len() {
+                remedy = Some(RunSizeRemedy {
+                    id,
+                    disk_gib: *disk_gib,
+                    beyond_catalog: true,
+                });
+            }
+        }
+        remedy
+    }
+}
+
+struct RunSizeRemedy {
+    id: &'static str,
+    disk_gib: u64,
+    beyond_catalog: bool,
 }
 
 impl fmt::Display for SqliteStorageError {
@@ -120,16 +146,30 @@ impl fmt::Display for SqliteStorageError {
                 write!(formatter, "{} ({} B)", occupant.name, occupant.bytes)?;
             }
         }
+        let refused_with_free_space = self.refused_with_free_space();
+        if refused_with_free_space {
+            write!(
+                formatter,
+                ". The write was refused (SQLITE_FULL, code 13); the storage volume reports {} B free",
+                self.available_bytes.unwrap_or(0)
+            )?;
+        }
         if self.exhausted() {
             write!(
                 formatter,
                 ". Free space or select a larger run size before resuming"
             )?;
-            if let Some((id, disk_gib)) = self.remedy() {
-                write!(
-                    formatter,
-                    ". Recommended run size: `{id}` ({disk_gib} GiB disk)"
-                )?;
+        }
+        if (self.exhausted() || refused_with_free_space)
+            && let Some(remedy) = self.remedy()
+        {
+            write!(
+                formatter,
+                ". Recommended run size: `{}` ({} GiB disk)",
+                remedy.id, remedy.disk_gib
+            )?;
+            if remedy.beyond_catalog {
+                formatter.write_str("; no documented size is larger")?;
             }
         }
         Ok(())

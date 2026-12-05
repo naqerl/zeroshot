@@ -255,6 +255,37 @@ impl GitTransport {
         }
     }
 
+    /// Reads one exact run-scoped ref without changing checkout refs.
+    pub async fn read_retention_ref(
+        &self,
+        reference: &str,
+        credential: SourceDeliveryCredential<'_>,
+    ) -> Result<Option<String>, SourceDeliveryError> {
+        if !valid_retention_ref(reference) {
+            return Err(SourceDeliveryError::Rejected);
+        }
+        let output = self
+            .execute(
+                &[
+                    "ls-remote".into(),
+                    "--refs".into(),
+                    "--".into(),
+                    self.remote.clone(),
+                    reference.to_owned().into(),
+                ],
+                credential,
+                self.config.deadline,
+            )
+            .await?
+            .require_success()?;
+        if output.stdout_truncated() || output.stdout().len() > 4096 {
+            return Err(SourceDeliveryError::identity(
+                "Git remote ref observation exceeded its bound",
+            ));
+        }
+        parse_ref(output.stdout(), reference)
+    }
+
     /// Publishes one exact run-scoped ref and confirms it, never a branch or review.
     pub async fn push_ref(
         &self,
@@ -262,22 +293,53 @@ impl GitTransport {
         revision: &str,
         credential: SourceDeliveryCredential<'_>,
     ) -> Result<(), SourceDeliveryError> {
-        if !valid_retention_ref(reference) || !valid_git_revision(revision) {
+        self.push_ref_with_lease(
+            RetentionPush {
+                reference,
+                revision,
+                expected_old: None,
+            },
+            credential,
+        )
+        .await
+    }
+
+    /// Moves one run-scoped ref only when the remote still holds the observed value.
+    pub async fn push_ref_updating(
+        &self,
+        push: RetentionPush<'_>,
+        credential: SourceDeliveryCredential<'_>,
+    ) -> Result<(), SourceDeliveryError> {
+        self.push_ref_with_lease(push, credential).await
+    }
+
+    async fn push_ref_with_lease(
+        &self,
+        push: RetentionPush<'_>,
+        credential: SourceDeliveryCredential<'_>,
+    ) -> Result<(), SourceDeliveryError> {
+        let RetentionPush {
+            reference,
+            revision,
+            expected_old,
+        } = push;
+        if !valid_retention_ref(reference)
+            || !valid_git_revision(revision)
+            || expected_old.is_some_and(|old| !valid_git_revision(old))
+        {
             return Err(SourceDeliveryError::Rejected);
         }
+        let mut arguments = vec!["push".into(), "--porcelain".into(), "--no-verify".into()];
+        if let Some(expected) = expected_old {
+            arguments.push(format!("--force-with-lease={reference}:{expected}").into());
+        }
+        arguments.extend([
+            "--".into(),
+            self.remote.clone(),
+            format!("{revision}:{reference}").into(),
+        ]);
         let result = self
-            .execute(
-                &[
-                    "push".into(),
-                    "--porcelain".into(),
-                    "--no-verify".into(),
-                    "--".into(),
-                    self.remote.clone(),
-                    format!("{revision}:{reference}").into(),
-                ],
-                credential,
-                self.config.deadline,
-            )
+            .execute(&arguments, credential, self.config.deadline)
             .await
             .and_then(GitCommandOutput::require_success);
         match result {
@@ -726,6 +788,13 @@ pub(crate) const fn object_format(revision: &str) -> &'static str {
     } else {
         "--object-format=sha1"
     }
+}
+
+/// One retention-ref publication; `expected_old` turns it into an observed-value move.
+pub struct RetentionPush<'a> {
+    pub reference: &'a str,
+    pub revision: &'a str,
+    pub expected_old: Option<&'a str>,
 }
 
 fn valid_retention_ref(reference: &str) -> bool {

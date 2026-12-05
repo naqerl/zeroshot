@@ -219,3 +219,133 @@ async fn retention_ref_is_recorded_before_cleanup_destroys_the_workspace() {
         Some(TerminalResult::Failed { ref reason, .. }) if reason.as_str() == "storage_failed"
     ));
 }
+
+struct RejectingSalvageLedger {
+    inner: Arc<FakeRunLedger>,
+    rejected: Arc<StdMutex<usize>>,
+}
+
+#[async_trait]
+impl crate::v2_run_ledger::RunLedger for RejectingSalvageLedger {
+    async fn create_or_get(
+        &self,
+        request: crate::v2_run_ledger::CreateRun,
+    ) -> Result<crate::v2_run_ledger::CreateRunOutcome, crate::v2_run_ledger::RunLedgerError> {
+        self.inner.create_or_get(request).await
+    }
+
+    async fn get(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Option<crate::v2_run_ledger::StoredRun>, crate::v2_run_ledger::RunLedgerError> {
+        self.inner.get(run_id).await
+    }
+
+    async fn get_by_submission_key(
+        &self,
+        submission_key: &openengine_cluster_protocol::IdempotencyKey,
+    ) -> Result<Option<crate::v2_run_ledger::StoredRun>, crate::v2_run_ledger::RunLedgerError> {
+        self.inner.get_by_submission_key(submission_key).await
+    }
+
+    async fn list(
+        &self,
+    ) -> Result<Vec<crate::v2_run_ledger::RunSummary>, crate::v2_run_ledger::RunLedgerError> {
+        self.inner.list().await
+    }
+
+    async fn append(
+        &self,
+        run_id: &RunId,
+        events: Vec<RunEvent>,
+    ) -> Result<crate::v2_run_ledger::AppendResult, crate::v2_run_ledger::RunLedgerError> {
+        if events
+            .iter()
+            .any(|event| matches!(event, RunEvent::WorkspaceSalvaged { .. }))
+        {
+            *self
+                .rejected
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+            return Err(crate::v2_run_ledger::RunLedgerError::InvalidEvent(
+                "salvage append rejected",
+            ));
+        }
+        self.inner.append(run_id, events).await
+    }
+
+    async fn request_force_stop(
+        &self,
+        run_id: &RunId,
+    ) -> Result<crate::v2_run_ledger::AppendResult, crate::v2_run_ledger::RunLedgerError> {
+        self.inner.request_force_stop(run_id).await
+    }
+
+    async fn request_suspend(
+        &self,
+        run_id: &RunId,
+    ) -> Result<crate::v2_run_ledger::AppendResult, crate::v2_run_ledger::RunLedgerError> {
+        self.inner.request_suspend(run_id).await
+    }
+
+    async fn vector_cursor(
+        &self,
+        run_id: &RunId,
+        id: &openengine_cluster_protocol::VectorId,
+    ) -> Result<openengine_cluster_protocol::Cursor, crate::v2_run_ledger::RunLedgerError> {
+        self.inner.vector_cursor(run_id, id).await
+    }
+
+    async fn snapshot_and_tail(
+        &self,
+        run_id: &RunId,
+        after: Option<&openengine_cluster_protocol::Cursor>,
+    ) -> Result<crate::v2_run_ledger::SnapshotAndTail, crate::v2_run_ledger::RunLedgerError> {
+        self.inner.snapshot_and_tail(run_id, after).await
+    }
+}
+
+#[tokio::test]
+async fn rejected_salvage_append_is_reported_without_changing_the_terminal_cause() {
+    let mut harness = harness(
+        graph(
+            sequence(vec![step("worker", 1_000), succeed("done")], null_type()),
+            null_type(),
+        ),
+        Value::Null,
+        FakeDriver::default(),
+    )
+    .await;
+    let inner = harness.ledger.clone();
+    let rejected = Arc::new(StdMutex::new(0));
+    harness.supervisor.ledger = Arc::new(RejectingSalvageLedger {
+        inner: inner.clone(),
+        rejected: rejected.clone(),
+    });
+    let order = Arc::new(StdMutex::new(Vec::new()));
+    harness.supervisor.runtime_cleanup = Some(Arc::new(SalvagingCleanup {
+        order: order.clone(),
+    }));
+    harness
+        .supervisor
+        .fail_runtime("run ledger SQLite storage failed: disk is full", || {})
+        .await
+        .assert_value();
+    assert_eq!(*order.lock().assert_value(), vec!["salvage", "cleanup"]);
+    assert_eq!(*rejected.lock().assert_value(), 1);
+    let stored = stored_run(&inner).await;
+    assert!(matches!(
+        stored.snapshot.terminal,
+        Some(TerminalResult::Failed { ref reason, .. }) if reason.as_str() == "storage_failed"
+    ));
+    let tail = inner
+        .snapshot_and_tail(&stored.snapshot.run_id, None)
+        .await
+        .assert_value();
+    assert!(tail.events.iter().any(|stored| matches!(
+        &stored.event,
+        RunEvent::SafeLog { stream: SafeLogStream::Error, line, .. }
+            if line.as_str().contains("refs/zeroshot/runs/run-supervisor-test")
+                && line.as_str().contains("was not recorded")
+    )));
+}

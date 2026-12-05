@@ -864,7 +864,7 @@ impl NativeV2Supervisor {
         if let Some(live) = &self.live_output {
             live.record_salvage(&self.run_id, &reference).await;
         }
-        let _ = self
+        if let Err(error) = self
             .ledger
             .append(
                 &self.run_id,
@@ -872,7 +872,17 @@ impl NativeV2Supervisor {
                     reference: reference.clone(),
                 }],
             )
-            .await;
+            .await
+        {
+            let message = format!("Workspace retention ref {reference} was not recorded: {error}");
+            let recorded = match logging::error_log(None, message.clone(), None) {
+                Ok(log) => self.ledger.append(&self.run_id, vec![log]).await.is_ok(),
+                Err(_) => false,
+            };
+            if !recorded {
+                eprintln!("run {} {message}", self.run_id.as_str());
+            }
+        }
         Some(reference)
     }
 

@@ -308,6 +308,11 @@ pub trait CapsuleAllocator: Send + Sync {
         exit: RunRuntimeExit,
     ) -> Result<CapsuleDestroyed, CapsuleCleanupUnavailable>;
 
+    /// Publishes the run-scoped retention ref before a controller-reconstructed destroy.
+    async fn salvage_workspace(&self, _run_id: &RunId) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
     /// Reopen the workspace of an exclusively claimed, provably parked run without
     /// launching workers. The caller keeps the workspace claim through durable suspension.
     async fn recover_parked_checkpoints(

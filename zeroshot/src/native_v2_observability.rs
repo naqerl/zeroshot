@@ -288,6 +288,10 @@ impl NativeV2Observability {
         self.runtime.fail(run_id, None);
     }
 
+    pub(crate) fn record_salvage(&self, run_id: &RunId, reference: &str) {
+        self.runtime.record_salvage(run_id, reference);
+    }
+
     pub(crate) fn runtime_failed_with_cause(&self, run_id: &RunId, cause: &str) {
         self.runtime.fail(run_id, Some(cause));
     }

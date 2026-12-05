@@ -202,6 +202,10 @@ where
     ) -> Result<CapsuleDestroyed, CapsuleCleanupUnavailable> {
         self.core.cleanup.destroy_or_confirm_absent(exit).await
     }
+
+    async fn salvage_workspace(&self, _run_id: &RunId) -> Result<Option<String>, String> {
+        self.core.cleanup.salvage().await
+    }
 }
 
 pub(super) type FakeAllocator = TestAllocator<ImmediateAllocation>;

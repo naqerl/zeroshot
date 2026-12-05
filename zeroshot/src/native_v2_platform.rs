@@ -297,13 +297,76 @@ impl NativeV2PlatformController {
         Ok(())
     }
 
+    /// Retains the worker commit before every abnormal destroy, even when the ledger cannot record
+    /// the successful push. Salvage never blocks cleanup and cleanup never erases the attempt.
+    async fn salvage_before_destroy<F>(
+        &self,
+        run_id: &RunId,
+        destroy: F,
+    ) -> Result<CapsuleDestroyed, CapsuleCleanupUnavailable>
+    where
+        F: std::future::Future<Output = Result<CapsuleDestroyed, CapsuleCleanupUnavailable>>,
+    {
+        self.record_platform_salvage(run_id).await;
+        destroy.await
+    }
+
+    async fn record_platform_salvage(&self, run_id: &RunId) {
+        let reference = match self.allocator.salvage_workspace(run_id).await {
+            Ok(Some(reference)) => reference,
+            Ok(None) => return,
+            Err(cause) => {
+                let message = format!("Workspace retention failed: {cause}");
+                let recorded = match crate::native_v2_supervisor::logging::error_log(
+                    None,
+                    message.clone(),
+                    None,
+                ) {
+                    Ok(log) => self.ledger.append(run_id, vec![log]).await.is_ok(),
+                    Err(_) => false,
+                };
+                if !recorded {
+                    eprintln!("run {} {message}", run_id.as_str());
+                }
+                return;
+            }
+        };
+        self.observability.record_salvage(run_id, &reference);
+        if let Err(error) = self
+            .ledger
+            .append(
+                run_id,
+                vec![RunEvent::WorkspaceSalvaged {
+                    reference: reference.clone(),
+                }],
+            )
+            .await
+        {
+            let message = format!("Workspace retention ref {reference} was not recorded: {error}");
+            let recorded = match crate::native_v2_supervisor::logging::error_log(
+                None,
+                message.clone(),
+                None,
+            ) {
+                Ok(log) => self.ledger.append(run_id, vec![log]).await.is_ok(),
+                Err(_) => false,
+            };
+            if !recorded {
+                eprintln!("run {} {message}", run_id.as_str());
+            }
+        }
+    }
+
     async fn finish_lost_runtime(&self, stored: &StoredRun) -> Result<(), NativeV2PlatformError> {
         let run_id = &stored.snapshot.run_id;
         // Quarantine interrupted work and retain checkpoints until terminal publication succeeds.
-        self.allocator
-            .destroy_or_confirm_absent(run_id, RunRuntimeExit::RuntimeLost)
-            .await
-            .map_err(|_| NativeV2SupervisorError::RuntimeCleanup(RuntimeCleanupUnavailable))?;
+        self.salvage_before_destroy(
+            run_id,
+            self.allocator
+                .destroy_or_confirm_absent(run_id, RunRuntimeExit::RuntimeLost),
+        )
+        .await
+        .map_err(|_| NativeV2SupervisorError::RuntimeCleanup(RuntimeCleanupUnavailable))?;
         append_interrupted(
             self.ledger.as_ref(),
             stored,
@@ -630,10 +693,12 @@ impl NativeV2PlatformController {
         .await;
         if let Err(error) = initialized {
             // Runtime-loss cleanup preserves the restored workspace and its recovery lineage.
-            cleanup
-                .destroy_or_confirm_absent(RunRuntimeExit::RuntimeLost)
-                .await
-                .map_err(|_| NativeV2SupervisorError::RuntimeCleanup(RuntimeCleanupUnavailable))?;
+            self.salvage_before_destroy(
+                &run_id,
+                cleanup.destroy_or_confirm_absent(RunRuntimeExit::RuntimeLost),
+            )
+            .await
+            .map_err(|_| NativeV2SupervisorError::RuntimeCleanup(RuntimeCleanupUnavailable))?;
             self.append_unavailable(&run_id, "runtime_unavailable")
                 .await?;
             return Err(error);
@@ -1251,10 +1316,13 @@ impl NativeV2PlatformController {
             return Ok(());
         }
         let _claim = self.allocator.claim_controller(run_id).await?;
-        self.allocator
-            .destroy_or_confirm_absent(run_id, RunRuntimeExit::ForceStopped)
-            .await
-            .map_err(|_| NativeV2SupervisorError::RuntimeCleanup(RuntimeCleanupUnavailable))?;
+        self.salvage_before_destroy(
+            run_id,
+            self.allocator
+                .destroy_or_confirm_absent(run_id, RunRuntimeExit::ForceStopped),
+        )
+        .await
+        .map_err(|_| NativeV2SupervisorError::RuntimeCleanup(RuntimeCleanupUnavailable))?;
         let stored = self
             .ledger
             .get(run_id)

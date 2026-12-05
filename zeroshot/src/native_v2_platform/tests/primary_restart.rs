@@ -200,6 +200,24 @@ async fn restart_preserves_primary_success_and_failure_with_incomplete_auxiliary
 }
 
 #[tokio::test]
+async fn reconciled_lost_runtime_salvages_before_destroying_the_workspace() {
+    let fixture = harness(Behavior::Complete).await;
+    let request = seed_tail(&fixture.ledger, "reconcile-salvage", false, false).await;
+    fixture
+        .cleanup
+        .salvage_with("refs/zeroshot/runs/reconcile-salvage");
+    let controller = restart(&fixture).await;
+    let stored = stored_primary(&fixture.ledger, &request.run_id).await;
+    assert_eq!(
+        stored.snapshot.salvaged_ref.as_deref(),
+        Some("refs/zeroshot/runs/reconcile-salvage")
+    );
+    assert!(stored.snapshot.terminal.is_some());
+    assert_eq!(fixture.cleanup.order(), vec!["salvage", "destroy"]);
+    drop(controller);
+}
+
+#[tokio::test]
 async fn restart_without_auxiliary_work_preserves_complete_usage() {
     let fixture = harness(Behavior::Complete).await;
     let request = seed_tail(&fixture.ledger, "primary-no-auxiliary", false, false).await;

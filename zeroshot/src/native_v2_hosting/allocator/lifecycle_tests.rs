@@ -771,12 +771,12 @@ fn context_environment_and_private_guidance_reach_every_core_harness() {
             .assert_value()
             .context();
         for required in [
-            "Cargo home and target directories",
+            "`CARGO_HOME`",
+            "`CARGO_TARGET_DIR`",
             "shared by every node",
             "outside the delivered workspace",
             "`medium`",
-            "`xl` or larger",
-            "256 GiB disk",
+            "workspace-wide build of any language may need a larger run size",
         ] {
             assert!(
                 cache_guidance.contains(required),

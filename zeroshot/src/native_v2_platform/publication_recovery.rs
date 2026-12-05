@@ -134,6 +134,10 @@ struct RecoveredRuntimeCleanup {
 
 #[async_trait]
 impl RunRuntimeCleanup for RecoveredRuntimeCleanup {
+    async fn salvage(&self) -> Result<Option<String>, String> {
+        self.allocator.salvage_workspace(&self.run_id).await
+    }
+
     async fn cleanup(&self, exit: RunRuntimeExit) -> Result<(), RuntimeCleanupUnavailable> {
         self.allocator
             .destroy_or_confirm_absent(&self.run_id, exit)

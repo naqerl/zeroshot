@@ -45,8 +45,9 @@ larger documented run size and its disk. A permissions or open error is never de
 exhaustion.
 
 Retention outranks diagnosis and cleanup. Once the worker has produced a commit, a later failure
-pushes the exact HEAD to the run-scoped `refs/zeroshot/runs/<run-id>` ref before the workspace is
-destroyed, and records that ref in run metadata as `salvagedRef`. This path never writes the PR
+first pushes an immutable per-commit anchor `refs/zeroshot/runs/<run-id>-<revision>` and then moves
+the run-scoped `refs/zeroshot/runs/<run-id>` ref to the exact HEAD before the workspace is
+destroyed, and records the run-scoped ref in run metadata as `salvagedRef`. This path never writes the PR
 branch or creates a review: the authored delivery node remains the only writer of the delivered
 branch, so a failed run cannot look delivered. Force-stop and cleanup still release the workspace;
 the ref remains on the source remote.

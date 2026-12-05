@@ -85,17 +85,19 @@ one node is therefore reused by the next, and neither the registry cache nor `ta
 the PR. They are only names added to the otherwise strict launch-environment allowlist; their
 values point at the existing supervisor-owned scratch area.
 
-The platform default run size is too small for a workspace-wide Rust build because a checkout,
-target directory and checkpoint staging can coexist. The documented rule for Rust briefs is an
-`xl` or larger runtime-plan size: `xl` offers 256 GiB disk, then `xxl` 512 GiB and `xxxl` 1 TiB.
-The platform catalog currently defaults to `medium` (64 GiB); `large` is 128 GiB. The admitted size
-stays in run status, so a storage failure is attributable even after the runtime is gone.
+A workspace-wide build of any language can outgrow the platform default because a checkout,
+build output and checkpoint staging can coexist. Select a larger documented runtime-plan size when
+the work needs one: `medium` offers 64 GiB disk, `large` 128 GiB, `xl` 256 GiB, `xxl` 512 GiB and
+`xxxl` 1 TiB. The admitted size stays in run status, so a storage failure is attributable even
+after the runtime is gone.
 
 A ledger storage failure reports machine-owned evidence only: the volume mount point (never the
 run's private ledger path), available and total bytes, the three largest direct occupants with
-bounded sizes, and the next documented run size and advertised disk. A permissions or failed open
-is not reported as exhaustion, even when space measurement succeeds. Recovery guidance appears only
-when SQLite reports `SQLITE_FULL`, a native storage-full error, or zero available bytes.
+bounded sizes, and a documented run size derived from the measured need. A permissions or failed
+open is not reported as exhaustion, even when space measurement succeeds. A `SQLITE_FULL` write
+refusal while the volume still reports free bytes names the code and free bytes instead of claiming
+the volume is full. Recovery guidance appears when SQLite reports `SQLITE_FULL` without measured
+free space, a native storage-full error, or zero available bytes.
 
 Official local builds include contributed adapters; Platform and the default target image enable
 only core adapters. See [Harness adapters](../project/harness-adapters.md) for availability and
