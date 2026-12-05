@@ -297,6 +297,26 @@ impl SharedPathClientReport {
             cold_nodes: runtime.cold_nodes().iter().cloned().collect(),
         }
     }
+
+    /// A report that always fits one safe-log line. Truncation keeps the prefix and marks the
+    /// omission; a large graph must never turn this speed signal into a run failure.
+    #[must_use]
+    pub fn bounded_line(&self, max_bytes: usize) -> String {
+        const MARKER: &str = " [truncated]";
+        let rendered = self.to_string();
+        if rendered.len() <= max_bytes {
+            return rendered;
+        }
+        let budget = max_bytes.saturating_sub(MARKER.len());
+        let mut end = budget.min(rendered.len());
+        while end > 0 && !rendered.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut bounded = String::with_capacity(end + MARKER.len());
+        bounded.push_str(&rendered[..end]);
+        bounded.push_str(MARKER);
+        bounded
+    }
 }
 
 impl fmt::Display for SharedPathClientReport {

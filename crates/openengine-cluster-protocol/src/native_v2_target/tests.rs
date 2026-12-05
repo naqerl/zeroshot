@@ -869,3 +869,29 @@ fn client_reports_only_toolchains_actually_pointed_at_the_path() {
     };
     assert_eq!(cold.to_string(), "Build cache: off reason=inside-workspace");
 }
+
+#[test]
+fn client_build_cache_report_always_fits_one_safe_log_line() {
+    use crate::EnvironmentVariableName;
+    let root = format!("/{}", "r".repeat(MAX_SHARED_PATH_ROOT_BYTES - 1));
+    let admission = SharedPathAdmission::shared(
+        root,
+        [
+            EnvironmentVariableName::new("CARGO_TARGET_DIR").assert_value(),
+            EnvironmentVariableName::new("GOCACHE").assert_value(),
+            EnvironmentVariableName::new("npm_config_cache").assert_value(),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let report = SharedPathClientReport {
+        admission: Some(admission),
+        cold_nodes: (0..4_096)
+            .map(|index| crate::NodeName::new(format!("node-{index}")).assert_value())
+            .collect(),
+    };
+    let line = report.bounded_line(16 * 1024);
+    assert!(line.len() <= 16 * 1024);
+    assert!(line.starts_with("Build cache: shared root=/"));
+    assert!(line.ends_with(" [truncated]"));
+}

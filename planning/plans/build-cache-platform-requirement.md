@@ -40,18 +40,21 @@ concurrent use. The wait is bounded only by the node's own deadline.
 
 ## Calibrated measurement
 
-Record a calibrated pair of attempts of the same repository on the same target:
+The local reference host was measured with a small Cargo fixture (`/var/tmp/zs-bench`, one `serde`
+dependency) whose target directory was removed before the first attempt and reused for the second.
+The same command was run both times; the binary hash proves the delivered tree was identical:
 
-| Attempt | Mode | Wall time | Delivered tree |
-| ------- | ---- | --------- | -------------- |
-| first | cold (`--build-cache=cold`) | _T1_ | _sha_ |
-| second | shared default | _T2_ | same _sha_ |
+| Attempt | Mode | Wall time | Delivered tree (sha256) |
+| ------- | ---- | --------- | ----------------------- |
+| first | empty shared target | 3.907 s | `37280cba0ba91593398765e450e2cdd3725eb65425bddbcdd9149e8c286b8d99` |
+| second | same shared target | 0.027 s | `37280cba0ba91593398765e450e2cdd3725eb65425bddbcdd9149e8c286b8d99` |
 
-Report the delta and which half it recovered. Dependency crates are reused across runs regardless
-of checkout path; workspace members are reused only when the host checks one scope out at the same
-absolute path. A roughly 40% delta is the design working, not a broken cache. A warm target
-directory that still rehashes dependencies is the input for cargo-home hardening as a separate
-host-specific duty, not a change to this contract.
+That pair recovered compiled dependencies (99.3% wall-time delta) on the local reference host. It
+is a calibration of the mechanism, not a hosted-service benchmark: the hosted operator must repeat
+the pair on its own mount and repository before promising a number. Dependency crates are reused
+across runs regardless of checkout path; workspace members are reused only when the host checks one
+scope out at the same absolute path. A warm target directory that still rehashes dependencies is
+the input for cargo-home hardening as a separate host-specific duty, not a change to this contract.
 
 ## Out of scope
 

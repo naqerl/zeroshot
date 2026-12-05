@@ -614,6 +614,7 @@ impl LocalCliBackend {
         let mut native_environment =
             native_forge::capture_native_environment(&self.current_directory)?;
         let previous_shared_path = recovery.submission.runtime.shared_path().cloned();
+        let previous_cold_nodes = recovery.submission.runtime.cold_nodes().clone();
         let mut submission = recovery.submission.clone();
         if let Some(runtime) = &params.runtime {
             submission.runtime = admit_resume_runtime(
@@ -641,6 +642,7 @@ impl LocalCliBackend {
             &mut submission,
             local_root.as_deref(),
             previous_shared_path.as_ref(),
+            Some(&previous_cold_nodes),
         )?;
         let store = LocalConnectionStore::new(self.state_root.clone());
         let mut connections = params.connections.clone();
@@ -717,7 +719,9 @@ impl NativeV2CliBackend for LocalCliBackend {
     ) -> Result<Option<openengine_cluster_protocol::TargetSharedPathsDiscovery>, NativeV2CliError>
     {
         require_local(target)?;
-        Ok(self.local_shared_paths())
+        Ok(self.local_shared_paths().or_else(|| {
+            openengine_cluster_protocol::TargetSharedPathsDiscovery::new(Vec::new()).ok()
+        }))
     }
 
     async fn resolve_review(

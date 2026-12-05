@@ -233,13 +233,17 @@ fn runtime_replacement_reconciles_the_predecessor_admission() {
         variables: old_cache_variables(),
         ..RuntimeEnvironment::default()
     });
-    // A uniform/exact replacement does not carry sharedPath metadata.
+    // A uniform/exact replacement does not carry sharedPath or coldNodes metadata.
     *submission.runtime.shared_path_mut() = None;
+    let cold_nodes = [NodeName::new("verify").expect("node")]
+        .into_iter()
+        .collect();
 
     reconcile_resume(
         &mut submission,
         Some("/new/repository"),
         Some(&old_admission),
+        Some(&cold_nodes),
     )
     .expect("reconcile");
 
@@ -267,6 +271,7 @@ fn runtime_replacement_reconciles_the_predecessor_admission() {
             .and_then(|admission| admission.root.as_deref()),
         Some("/new/repository")
     );
+    assert_eq!(submission.runtime.cold_nodes(), &cold_nodes);
 }
 
 #[test]
@@ -288,7 +293,7 @@ fn unavailable_root_after_replacement_removes_the_old_export() {
     });
     *submission.runtime.shared_path_mut() = None;
 
-    reconcile_resume(&mut submission, None, Some(&old_admission)).expect("reconcile");
+    reconcile_resume(&mut submission, None, Some(&old_admission), None).expect("reconcile");
 
     let variables = &submission
         .environment

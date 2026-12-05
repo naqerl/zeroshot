@@ -41,7 +41,7 @@ pub(crate) async fn record_run_version(
             stream: SafeLogStream::System,
             line: SafeLogLine::new(concat!("Zeroshot version: ", env!("CARGO_PKG_VERSION")))?,
         }];
-        if let Some(runtime) = runtime.filter(|runtime| runtime.shared_path().is_some()) {
+        if let Some(runtime) = runtime {
             events.push(RunEvent::SafeLog {
                 execution: None,
                 diagnostic: None,
@@ -49,7 +49,7 @@ pub(crate) async fn record_run_version(
                 stream: SafeLogStream::System,
                 line: SafeLogLine::new(
                     openengine_cluster_protocol::SharedPathClientReport::from_runtime(runtime)
-                        .to_string(),
+                        .bounded_line(crate::v2_run_ledger::MAX_SAFE_LOG_BYTES),
                 )?,
             });
         }

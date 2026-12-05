@@ -24,7 +24,9 @@ pub(super) fn apply(
         .and_then(TargetSharedPathsDiscovery::repository);
     let Some(repository) = advertised else {
         runtime.cold_nodes_mut().clear();
-        *runtime.shared_path_mut() = None;
+        *runtime.shared_path_mut() = shared
+            .is_some()
+            .then(|| SharedPathAdmission::cold("unavailable"));
         return Ok(());
     };
     if run.build_cache == BuildCacheMode::Cold {
@@ -134,6 +136,7 @@ pub(crate) fn reconcile_resume(
     submission: &mut crate::native_v2_contract::RunSubmission,
     advertised_root: Option<&str>,
     previous: Option<&SharedPathAdmission>,
+    previous_cold_nodes: Option<&BTreeSet<NodeName>>,
 ) -> Result<(), NativeV2CliError> {
     let old = previous
         .cloned()
@@ -151,6 +154,9 @@ pub(crate) fn reconcile_resume(
         for name in &admission.variables {
             environment.variables.remove(name);
         }
+    }
+    if let Some(cold_nodes) = previous_cold_nodes {
+        *submission.runtime.cold_nodes_mut() = cold_nodes.clone();
     }
     if let Some(root) = advertised_root {
         let mut variables = shared_path_variables(root)
