@@ -258,6 +258,9 @@ impl ProductionCapsuleAllocator {
         }
         self.release_disposed_inputs(run_id, &origin, shutdown.exit())
             .await?;
+        if !matches!(shutdown, CapsuleShutdown::ReopenCheckpoint) {
+            self.retentions.lock().await.remove(run_id);
+        }
         Ok(CapsuleDestroyed::confirmed())
     }
 

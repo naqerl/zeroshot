@@ -142,7 +142,7 @@ fn guidance_requires_exhaustion_evidence() {
         (SQLITE_CANTOPEN, None, Some(12345), false),
         (SQLITE_CANTOPEN, None, Some(0), true),
         (SQLITE_CANTOPEN, Some(no_space), Some(12345), true),
-        (SQLITE_FULL, None, Some(12345), true),
+        (SQLITE_FULL, None, Some(12345), false),
         (SQLITE_FULL, None, None, true),
     ] {
         let error = RunLedgerError::SqliteStorage(SqliteStorageError {
@@ -159,6 +159,18 @@ fn guidance_requires_exhaustion_evidence() {
             guidance,
             "{message}"
         );
+        let refused = code == SQLITE_FULL && available_bytes == Some(12345);
+        assert_eq!(
+            message.contains("The write was refused (SQLITE_FULL, code 13)"),
+            refused,
+            "{message}"
+        );
+        if refused {
+            assert!(
+                message.contains("the storage volume reports 12345 B free"),
+                "{message}"
+            );
+        }
         if let Some(bytes) = available_bytes {
             assert!(message.contains(&format!("Available space on the storage volume: {bytes} B")));
         }
@@ -299,13 +311,22 @@ fn exhaustion_reports_the_volume_occupants_and_the_next_catalog_size() {
         "{message}"
     );
     let total = failure.volume_total_bytes.assert_value_with("volume total");
-    let (expected_size, expected_disk) = if total < 256 * 1024 * 1024 * 1024 {
-        ("xl", 256)
-    } else if total < 512 * 1024 * 1024 * 1024 {
-        ("xxl", 512)
-    } else {
-        ("xxxl", 1024)
-    };
+    let occupied = failure
+        .occupants
+        .iter()
+        .map(|occupant| occupant.bytes)
+        .sum::<u64>();
+    let need = occupied.max(total).saturating_mul(2);
+    let (expected_size, expected_disk) = [
+        ("medium", 64_u64),
+        ("large", 128),
+        ("xl", 256),
+        ("xxl", 512),
+        ("xxxl", 1024),
+    ]
+    .into_iter()
+    .find(|(_, disk_gib)| disk_gib.saturating_mul(1024 * 1024 * 1024) >= need)
+    .unwrap_or(("xxxl", 1024));
     assert!(
         message.contains(&format!(
             "Recommended run size: `{expected_size}` ({expected_disk} GiB disk)"
@@ -379,6 +400,104 @@ fn mount_small_tmpfs(path: &std::path::Path) -> Option<TmpfsVolume> {
     })
 }
 
+#[test]
+fn size_advice_derives_from_the_measured_volume() {
+    use crate::v2_run_ledger::SqliteStorageError;
+    let mut failure = SqliteStorageError {
+        code: rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+        system_error: None,
+        available_bytes: Some(0),
+        volume_mount_point: None,
+        volume_total_bytes: Some(64 * 1024 * 1024),
+        occupants: Vec::new(),
+    };
+    let message = failure.to_string();
+    assert!(
+        message.contains("Recommended run size: `medium` (64 GiB disk)"),
+        "{message}"
+    );
+    assert!(!message.contains("`xl`"), "{message}");
+
+    failure.volume_total_bytes = Some(300 * 1024 * 1024 * 1024);
+    let message = failure.to_string();
+    assert!(
+        message.contains("Recommended run size: `xxxl` (1024 GiB disk)"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("no documented size is larger"),
+        "{message}"
+    );
+
+    failure.volume_total_bytes = Some(600 * 1024 * 1024 * 1024);
+    let message = failure.to_string();
+    assert!(
+        message.contains("Recommended run size: `xxxl` (1024 GiB disk)"),
+        "{message}"
+    );
+    assert!(
+        message.contains("no documented size is larger"),
+        "{message}"
+    );
+
+    failure.volume_total_bytes = None;
+    let message = failure.to_string();
+    assert!(!message.contains("Recommended run size"), "{message}");
+}
+
+#[test]
+fn a_refused_write_on_a_volume_with_free_space_is_not_exhaustion() {
+    use crate::v2_run_ledger::SqliteStorageError;
+    let failure = SqliteStorageError {
+        code: rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+        system_error: None,
+        available_bytes: Some(147_456),
+        volume_mount_point: Some(std::path::PathBuf::from("/tmp")),
+        volume_total_bytes: Some(64 * 1024 * 1024),
+        occupants: Vec::new(),
+    };
+    let message = failure.to_string();
+    assert!(
+        message.contains("Ledger storage volume: /tmp (67108864 B total)"),
+        "{message}"
+    );
+    assert!(
+        message.contains("The write was refused (SQLITE_FULL, code 13)"),
+        "{message}"
+    );
+    assert!(
+        message.contains("the storage volume reports 147456 B free"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("Free space or select a larger run size"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Recommended run size: `medium` (64 GiB disk)"),
+        "{message}"
+    );
+    for forbidden in ["Rust", "cargo", "codex", "claude", "pi "] {
+        assert!(!message.contains(forbidden), "{message}");
+    }
+}
+
+#[test]
+fn occupant_scan_stops_at_an_explicit_entry_budget() {
+    let root = tempfile::tempdir().assert_value();
+    let ledger = root.path().join("ledger.sqlite3");
+    for index in 0..12_u64 {
+        std::fs::write(root.path().join(format!("entry-{index}")), vec![0_u8; 8]).assert_value();
+    }
+    let occupants = largest_occupants_with_budget(root.path(), &ledger, 1);
+    assert_eq!(occupants.len(), 1, "{occupants:?}");
+    assert!(occupants[0].name.starts_with("entry-"), "{occupants:?}");
+    assert!(
+        largest_occupants_with_budget(root.path(), &ledger, 0).is_empty(),
+        "an exhausted entry budget scans nothing"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn root_full_temporary_ledger_volume_reports_named_cause_occupants_and_remedy() {
@@ -441,7 +560,7 @@ async fn root_full_temporary_ledger_volume_reports_named_cause_occupants_and_rem
         "{message}"
     );
     assert!(
-        message.contains("Recommended run size: `xl` (256 GiB disk)"),
+        message.contains("Recommended run size: `medium` (64 GiB disk)"),
         "{message}"
     );
     assert!(!message.contains("private-ledger.sqlite3"), "{message}");

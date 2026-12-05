@@ -60,9 +60,29 @@ impl SourceDeliveryAuthority for GitDeliveryAuthority {
         request: &SourceRetentionRefRequest,
         credential: SourceDeliveryCredential<'_>,
     ) -> Result<(), SourceDeliveryError> {
-        self.transport
-            .push_ref(&request.reference, &request.revision, credential)
-            .await
+        match request.update {
+            crate::source_code_provider::SourceRetentionRefUpdate::Create => {
+                self.transport
+                    .push_ref(&request.reference, &request.revision, credential)
+                    .await
+            }
+            crate::source_code_provider::SourceRetentionRefUpdate::Move => {
+                let expected = self
+                    .transport
+                    .read_retention_ref(&request.reference, credential)
+                    .await?;
+                self.transport
+                    .push_ref_updating(
+                        crate::native_v2_delivery::transport::RetentionPush {
+                            reference: &request.reference,
+                            revision: &request.revision,
+                            expected_old: expected.as_deref(),
+                        },
+                        credential,
+                    )
+                    .await
+            }
+        }
     }
     async fn open_or_update_review(
         &self,

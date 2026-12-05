@@ -49,8 +49,10 @@ use crate::native_v2_supervisor::checkpoints::{
 };
 use crate::native_v2_target_authority::OperatorDiagnosticStore;
 use crate::native_v2_delivery::git::SystemGit;
-use crate::native_v2_delivery::transport::source_credential;
-use crate::source_code_provider::{SourceDeliveryAuthority, SourceRetentionRefRequest};
+use crate::native_v2_delivery::transport::{GitTransport, GitTransportConfig, source_credential};
+use crate::source_code_provider::{
+    SourceDeliveryAuthority, SourceRetentionRefRequest, SourceRetentionRefUpdate,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -169,6 +171,8 @@ pub(super) struct ProductionCapsuleAllocator {
     operator_diagnostics: Arc<OperatorDiagnosticStore>,
     process_pools: ActiveRunProcessPools,
     active: Arc<Mutex<BTreeMap<RunId, Arc<ProductionCapsuleState>>>>,
+    // Retains credential-bearing retention authority across checkpoint reopen within this process.
+    retentions: Mutex<BTreeMap<RunId, Arc<WorkspaceRetention>>>,
     allocated: Mutex<BTreeSet<RunId>>,
     allocation_turns: AllocationTurns,
     prepare_filesystem: FilesystemPreparer,
@@ -199,6 +203,7 @@ impl ProductionCapsuleAllocator {
             operator_diagnostics,
             process_pools,
             active: Arc::new(Mutex::new(BTreeMap::new())),
+            retentions: Mutex::new(BTreeMap::new()),
             allocated: Mutex::new(BTreeSet::new()),
             allocation_turns: AllocationTurns::default(),
             prepare_filesystem: production_filesystem,
@@ -497,7 +502,11 @@ impl ProductionCapsuleAllocator {
             ..
         } = prepared;
         if let Some(retention) = retention {
-            let _ = state.retention.set(retention);
+            let _ = state.retention.set(retention.clone());
+            self.retentions
+                .lock()
+                .await
+                .insert(run_id.clone(), retention);
         }
         let memory = crate::active_memory::runtime::PreparedActiveMemory::prepare_hosted(
             crate::active_memory::runtime::MemoryPreparation {
@@ -691,6 +700,65 @@ impl ProductionCapsuleAllocator {
     }
 }
 
+impl ProductionCapsuleAllocator {
+    /// Reconstructs the retention push from the retained workspace after a controller restart.
+    /// The workspace remote carries no secret; a push that still needs unavailable credentials is
+    /// reported, so salvage never pretends to have retained a commit it could not publish.
+    async fn salvage_recovered_workspace(
+        allocator: &ProductionCapsuleAllocator,
+        run_id: &RunId,
+    ) -> Result<Option<String>, String> {
+        let workspace = CapsuleBuildPaths::new(&allocator.config.storage_root, run_id).workspace;
+        if !workspace.is_dir() {
+            return Ok(None);
+        }
+        let git = SystemGit::new(allocator.config.git_program.clone());
+        let revision = git
+            .head_commit(&workspace)
+            .await
+            .map_err(|error| format!("cannot read the worker commit: {error}"))?;
+        let remote = git
+            .remote_url(&workspace, "origin")
+            .await
+            .map_err(|error| format!("cannot read the workspace remote: {error}"))?;
+        let reference = format!("refs/zeroshot/runs/{}", run_id.as_str());
+        let anchor = format!("{reference}-{}", &revision[..revision.len().min(12)]);
+        let transport = GitTransport::new(
+            GitTransportConfig {
+                git_program: allocator.config.git_program.clone(),
+                workspace,
+                home_directory: allocator.config.storage_root.clone(),
+                private_directory: allocator.config.storage_root.clone(),
+                identity: None,
+                local_environment: None,
+                deadline: Duration::from_secs(30),
+            },
+            remote,
+        );
+        let credential = source_credential("", None);
+        transport
+            .push_ref(&anchor, &revision, credential)
+            .await
+            .map_err(|error| format!("cannot publish {anchor}: {error}"))?;
+        let previous = transport
+            .read_retention_ref(&reference, credential)
+            .await
+            .map_err(|error| format!("cannot observe {reference}: {error}"))?;
+        transport
+            .push_ref_updating(
+                crate::native_v2_delivery::transport::RetentionPush {
+                    reference: &reference,
+                    revision: &revision,
+                    expected_old: previous.as_deref(),
+                },
+                credential,
+            )
+            .await
+            .map_err(|error| format!("cannot publish {reference}: {error}"))?;
+        Ok(Some(reference))
+    }
+}
+
 #[async_trait]
 impl CapsuleAllocator for ProductionCapsuleAllocator {
     fn supports_environment_teardown(&self) -> bool {
@@ -750,6 +818,21 @@ impl CapsuleAllocator for ProductionCapsuleAllocator {
         exit: RunRuntimeExit,
     ) -> Result<CapsuleDestroyed, CapsuleCleanupUnavailable> {
         self.destroy_capsule(run_id, exit.into()).await
+    }
+
+    async fn salvage_workspace(&self, run_id: &RunId) -> Result<Option<String>, String> {
+        let active = self.active.lock().await.get(run_id).cloned();
+        let retention = match active
+            .as_ref()
+            .and_then(|state| state.retention.get().cloned())
+        {
+            Some(retention) => Some(retention),
+            None => self.retentions.lock().await.get(run_id).cloned(),
+        };
+        if let Some(retention) = retention {
+            return retention.publish().await;
+        }
+        Self::salvage_recovered_workspace(self, run_id).await
     }
 
     async fn recover_parked_checkpoints(
@@ -1165,14 +1248,28 @@ impl WorkspaceRetention {
             return Ok(None);
         }
         let reference = format!("refs/zeroshot/runs/{}", self.run_id.as_str());
+        let anchor = format!("{reference}-{}", &revision[..revision.len().min(12)]);
+        let credential = source_credential(&self.token, self.git_credentials.as_ref())
+            .with_forge_token(&self.token);
+        // The immutable per-commit anchor survives every later move of the run-level name.
+        let anchor_request = SourceRetentionRefRequest {
+            workspace: self.workspace.clone(),
+            target: self.target.clone(),
+            reference: anchor.clone(),
+            revision: revision.clone(),
+            update: SourceRetentionRefUpdate::Create,
+        };
+        self.authority
+            .push_retention_ref(&anchor_request, credential)
+            .await
+            .map_err(|error| format!("cannot publish {anchor}: {error}"))?;
         let request = SourceRetentionRefRequest {
             workspace: self.workspace.clone(),
             target: self.target.clone(),
             reference: reference.clone(),
             revision,
+            update: SourceRetentionRefUpdate::Move,
         };
-        let credential = source_credential(&self.token, self.git_credentials.as_ref())
-            .with_forge_token(&self.token);
         self.authority
             .push_retention_ref(&request, credential)
             .await

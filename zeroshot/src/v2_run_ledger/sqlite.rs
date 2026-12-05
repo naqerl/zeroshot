@@ -898,61 +898,72 @@ fn largest_occupants(
     volume: &Path,
     ledger: &Path,
 ) -> Vec<crate::v2_run_ledger::storage_failure::StorageOccupant> {
+    const MAX_SCAN_ENTRIES: usize = 20_000;
+    largest_occupants_with_budget(volume, ledger, MAX_SCAN_ENTRIES)
+}
+
+fn largest_occupants_with_budget(
+    volume: &Path,
+    ledger: &Path,
+    max_scan_entries: usize,
+) -> Vec<crate::v2_run_ledger::storage_failure::StorageOccupant> {
     use crate::v2_run_ledger::storage_failure::StorageOccupant;
     const MAX_OCCUPANTS: usize = 3;
-    const MAX_SCAN_ENTRIES: usize = 20_000;
     const MAX_NAME_BYTES: usize = 128;
 
-    let mut budget = MAX_SCAN_ENTRIES;
+    let mut budget = max_scan_entries;
     let Ok(entries) = std::fs::read_dir(volume) else {
         return Vec::new();
     };
     let ledger_name = ledger.file_name();
-    let mut occupants = entries
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            // Occupants are diagnostics, never the run's private ledger identity or sidecars.
-            let name = entry.file_name();
-            let private = ledger_name.is_some_and(|ledger_name| {
-                if name == ledger_name {
-                    return true;
+    let mut occupants = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        // The budget covers every direct volume entry, not only directory descendants.
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+        // Occupants are diagnostics, never the run's private ledger identity or sidecars.
+        let name = entry.file_name();
+        let private = ledger_name.is_some_and(|ledger_name| {
+            if name == ledger_name {
+                return true;
+            }
+            ["-journal", "-wal", "-shm"].iter().any(|suffix| {
+                let mut sidecar = ledger_name.to_os_string();
+                sidecar.push(suffix);
+                name == sidecar
+            })
+        });
+        if private {
+            continue;
+        }
+        let name = name.to_string_lossy().into_owned();
+        let name = if name.len() > MAX_NAME_BYTES {
+            let mut end = MAX_NAME_BYTES;
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}…", &name[..end])
+        } else {
+            name
+        };
+        let bytes = entry
+            .file_type()
+            .ok()
+            .filter(|kind| !kind.is_symlink())
+            .map(|kind| {
+                if kind.is_dir() {
+                    directory_bytes(&entry.path(), 0, &mut budget)
+                } else if kind.is_file() {
+                    entry.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+                } else {
+                    0
                 }
-                ["-journal", "-wal", "-shm"].iter().any(|suffix| {
-                    let mut sidecar = ledger_name.to_os_string();
-                    sidecar.push(suffix);
-                    name == sidecar
-                })
-            });
-            !private
-        })
-        .map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let name = if name.len() > MAX_NAME_BYTES {
-                let mut end = MAX_NAME_BYTES;
-                while !name.is_char_boundary(end) {
-                    end -= 1;
-                }
-                format!("{}…", &name[..end])
-            } else {
-                name
-            };
-            let bytes = entry
-                .file_type()
-                .ok()
-                .filter(|kind| !kind.is_symlink())
-                .map(|kind| {
-                    if kind.is_dir() {
-                        directory_bytes(&entry.path(), 0, &mut budget)
-                    } else if kind.is_file() {
-                        entry.metadata().map(|metadata| metadata.len()).unwrap_or(0)
-                    } else {
-                        0
-                    }
-                })
-                .unwrap_or(0);
-            StorageOccupant { name, bytes }
-        })
-        .collect::<Vec<_>>();
+            })
+            .unwrap_or(0);
+        occupants.push(StorageOccupant { name, bytes });
+    }
     occupants.sort_by(|left, right| {
         right
             .bytes

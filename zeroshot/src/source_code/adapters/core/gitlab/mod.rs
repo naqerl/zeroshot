@@ -255,9 +255,27 @@ impl SourceDeliveryAuthority for GitLabDeliveryAuthority {
         credential: SourceDeliveryCredential<'_>,
     ) -> Result<(), SourceDeliveryError> {
         self.project(&request.target.repository, credential).await?;
-        self.git()?
-            .push_ref(&request.reference, &request.revision, credential)
-            .await
+        let git = self.git()?;
+        match request.update {
+            crate::source_code_provider::SourceRetentionRefUpdate::Create => {
+                git.push_ref(&request.reference, &request.revision, credential)
+                    .await
+            }
+            crate::source_code_provider::SourceRetentionRefUpdate::Move => {
+                let expected = git
+                    .read_retention_ref(&request.reference, credential)
+                    .await?;
+                git.push_ref_updating(
+                    crate::native_v2_delivery::transport::RetentionPush {
+                        reference: &request.reference,
+                        revision: &request.revision,
+                        expected_old: expected.as_deref(),
+                    },
+                    credential,
+                )
+                .await
+            }
+        }
     }
 
     async fn open_or_update_review(

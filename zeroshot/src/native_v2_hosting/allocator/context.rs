@@ -247,7 +247,7 @@ pub(super) fn agent_context(
         .size()
         .map_or("the admitted run size", |size| size.as_str());
     let mut guidance = format!(
-        "Cargo home and target directories are shared by every node at {} and {}. They live outside the delivered workspace, so builds in one node are reused by the next and never enter the PR. The admitted run size is `{size}`; a Rust brief needs `xl` or larger (at least 256 GiB disk) because the platform default is too small for a workspace-wide build.\n",
+        "`CARGO_HOME` and `CARGO_TARGET_DIR` are shared by every node at {} and {}. They live outside the delivered workspace, so builds in one node are reused by the next and never enter the PR. The admitted run size is `{size}`; a workspace-wide build of any language may need a larger run size.\n",
         cache.join("cargo").display(),
         cache.join("target").display(),
     );

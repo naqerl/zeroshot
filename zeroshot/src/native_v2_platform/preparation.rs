@@ -371,10 +371,13 @@ impl NativeV2PlatformController {
                 .await
                 .unwrap_or(PreparationFailure::unavailable("runtime_lost"))
         };
-        self.allocator
-            .destroy_or_confirm_absent(run_id, failure.exit)
-            .await
-            .map_err(|_| NativeV2SupervisorError::RuntimeCleanup(RuntimeCleanupUnavailable))?;
+        self.salvage_before_destroy(
+            run_id,
+            self.allocator
+                .destroy_or_confirm_absent(run_id, failure.exit),
+        )
+        .await
+        .map_err(|_| NativeV2SupervisorError::RuntimeCleanup(RuntimeCleanupUnavailable))?;
         if force || failure.reason == "force_stopped" {
             self.ledger.request_force_stop(run_id).await?;
         }

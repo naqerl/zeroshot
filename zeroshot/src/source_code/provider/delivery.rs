@@ -146,6 +146,15 @@ pub struct SourcePushRequest {
     pub head_revision: String,
 }
 
+/// How one run-scoped retention ref is published.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceRetentionRefUpdate {
+    /// First publication of an immutable anchor: never forced.
+    Create,
+    /// Move a run-level name after observing its current value.
+    Move,
+}
+
 /// One run-scoped retention ref. It is never the PR branch and never creates a review.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceRetentionRefRequest {
@@ -153,6 +162,7 @@ pub struct SourceRetentionRefRequest {
     pub target: DeliveryTarget,
     pub reference: String,
     pub revision: String,
+    pub update: SourceRetentionRefUpdate,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

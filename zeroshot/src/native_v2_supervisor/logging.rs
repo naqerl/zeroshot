@@ -256,7 +256,7 @@ pub(crate) fn terminal_failure_events(
     Ok(events)
 }
 
-pub(super) fn error_log(
+pub(crate) fn error_log(
     execution: Option<crate::full_v1_reducer::ExecutionId>,
     message: String,
     diagnostic: Option<FailureDiagnosticKind>,
