@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, ffi};
 
-use super::{LedgerConnection, RunLedgerError, available_space, sqlite_error, storage_context};
+use super::{LedgerConnection, RunLedgerError, sqlite_error, storage_context, storage_evidence};
 use crate::execution::platform::{self, FileAccess};
 
 #[path = "readonly/lock.rs"]
@@ -28,7 +28,7 @@ pub(super) fn open(path: &Path) -> Result<LedgerConnection, RunLedgerError> {
         Err(error) => Err(storage_context(
             sqlite_error(error),
             Some(&connection),
-            || available_space(Some(path)),
+            || storage_evidence(Some(path)),
         )),
     }
 }
@@ -38,7 +38,7 @@ fn open_connection(path: &Path) -> Result<Connection, RunLedgerError> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|error| storage_context(sqlite_error(error), None, || available_space(Some(path))))
+    .map_err(|error| storage_context(sqlite_error(error), None, || storage_evidence(Some(path))))
 }
 
 fn read_schema(connection: &Connection) -> rusqlite::Result<()> {
@@ -60,7 +60,7 @@ fn recover(source: &mut Connection, path: &Path) -> Result<LedgerConnection, Run
         platform::open_readonly_file(&journal_path).map_err(|_| RunLedgerError::Storage)?;
     let metadata = journal.metadata().map_err(|_| RunLedgerError::Storage)?;
     let identity = platform::file_identity(&journal).map_err(|_| RunLedgerError::Storage)?;
-    let source_error = |error| storage_context(error, None, || available_space(Some(path)));
+    let source_error = |error| storage_context(error, None, || storage_evidence(Some(path)));
     let guard = SharedReadLock::acquire(source).map_err(source_error)?;
     guard.require_no_writer().map_err(source_error)?;
     require_single_database_journal(&mut journal)?;
@@ -106,18 +106,18 @@ fn recover(source: &mut Connection, path: &Path) -> Result<LedgerConnection, Run
 fn open_image(image: &Path) -> Result<Connection, RunLedgerError> {
     // Measure image failures on their own volume, before the temporary directory is removed.
     let recovered = Connection::open(image).map_err(|error| {
-        storage_context(sqlite_error(error), None, || available_space(Some(image)))
+        storage_context(sqlite_error(error), None, || storage_evidence(Some(image)))
     })?;
     read_schema(&recovered).map_err(|error| {
         storage_context(sqlite_error(error), Some(&recovered), || {
-            available_space(Some(image))
+            storage_evidence(Some(image))
         })
     })?;
     drop(recovered);
     let connection = open_connection(image)?;
     read_schema(&connection).map_err(|error| {
         storage_context(sqlite_error(error), Some(&connection), || {
-            available_space(Some(image))
+            storage_evidence(Some(image))
         })
     })?;
     Ok(connection)

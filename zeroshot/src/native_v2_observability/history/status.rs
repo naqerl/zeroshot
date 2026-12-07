@@ -139,11 +139,17 @@ pub(crate) fn confirmed_failure(
         RunStatus::Finished {
             terminal_result: TerminalResult::Failed { reason, context },
             ..
-        } if reason.as_str() == "runtime_failed" => Some(RuntimeFailure {
-            at_cursor: status.at_cursor,
-            reason: "runtime_failed".into(),
-            context,
-        }),
+        } if matches!(
+            reason.as_str(),
+            "runtime_failed" | "runtime_lost" | "storage_failed"
+        ) =>
+        {
+            Some(RuntimeFailure {
+                at_cursor: status.at_cursor,
+                reason: reason.as_str().to_owned(),
+                context,
+            })
+        }
         _ => None,
     }
 }
@@ -152,4 +158,113 @@ fn valid_status(snapshot: &RunSnapshot, status: &RunStatusResult) -> bool {
     status.run_id == snapshot.run_id
         && cursor_sequence(&status.at_cursor)
             .is_ok_and(|at| at <= i64::MAX as u64 && cursor_for(at) == status.at_cursor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openengine_cluster_protocol::{EnumLabel, RunStatus, TerminalResult};
+
+    fn snapshot() -> RunSnapshot {
+        let admitted = crate::native_v2_runner::test_support::admitted();
+        RunSnapshot::admitted(RunId::new("run-history-storage-failure"), &admitted)
+            .expect("admitted test snapshot")
+    }
+
+    fn finished(snapshot: &RunSnapshot, reason: &str) -> RunStatusResult {
+        RunStatusResult {
+            steering: Default::default(),
+            part_id: snapshot.run_id.clone(),
+            current_part_id: snapshot.run_id.clone(),
+            run_id: snapshot.run_id.clone(),
+            title: snapshot.title.clone(),
+            source: snapshot.source.clone(),
+            workspace: snapshot.workspace.clone(),
+            context_sources: snapshot.context_sources.clone(),
+            size: snapshot.size.clone(),
+            at_cursor: snapshot.cursor.clone(),
+            status: RunStatus::Finished {
+                terminal_result: TerminalResult::Failed {
+                    context: None,
+                    reason: EnumLabel::new(reason).expect("test reason"),
+                },
+                metadata: Default::default(),
+            },
+            controller: None,
+            workspace_recovery: Default::default(),
+        }
+    }
+
+    #[test]
+    fn confirmed_failure_preserves_the_storage_terminal_reason() {
+        let snapshot = snapshot();
+        let failure = confirmed_failure(&snapshot, finished(&snapshot, "storage_failed"))
+            .expect("storage failure is observable before its terminal append");
+        assert_eq!(failure.reason, "storage_failed");
+        assert_eq!(failure.at_cursor, snapshot.cursor);
+        assert!(confirmed_failure(&snapshot, finished(&snapshot, "unrelated")).is_none());
+    }
+
+    #[tokio::test]
+    async fn history_definition_observes_an_unpersisted_storage_failure() {
+        use std::sync::Arc;
+        use openengine_cluster_protocol::{IdempotencyKey, Sha256Digest};
+        use openengine_cluster_testkit::assertions::AssertValue;
+        use crate::v2_run_ledger::fake::FakeRunLedger;
+        use crate::v2_run_ledger::{CreateRun, RunLedger};
+
+        let admitted = crate::native_v2_runner::test_support::admitted();
+        let run_id = RunId::new(uuid::Uuid::now_v7().to_string());
+        let ledger = Arc::new(FakeRunLedger::new());
+        ledger
+            .create_or_get(CreateRun {
+                run_id: run_id.clone(),
+                submission_key: IdempotencyKey::new("history-storage-status").assert_value(),
+                submission_digest: Sha256Digest::new("b".repeat(64)).assert_value(),
+                admitted,
+            })
+            .await
+            .assert_value();
+        let stored = ledger.get(&run_id).await.assert_value().assert_value();
+        let observability = crate::native_v2_observability::NativeV2Observability::new(ledger);
+        observability.track_runtime(&stored.snapshot).assert_value();
+        observability.runtime_failed_with_cause(
+            &run_id,
+            "run ledger SQLite storage failed: Error code 14: Unable to open the database file",
+        );
+        let observed = observability
+            .status(openengine_cluster_protocol::RunStatusParams::new(
+                run_id.clone(),
+            ))
+            .await
+            .assert_value();
+        assert!(
+            matches!(
+                observed.status,
+                RunStatus::Finished { ref terminal_result, .. }
+                    if matches!(terminal_result, TerminalResult::Failed { reason, .. } if reason.as_str() == "storage_failed")
+            ),
+            "{observed:?}"
+        );
+        let definition = observability
+            .history()
+            .definition(&run_id)
+            .await
+            .assert_value();
+        assert!(
+            matches!(
+                definition.terminal,
+                Some(TerminalResult::Failed { ref reason, .. })
+                    if reason.as_str() == "storage_failed"
+            ),
+            "{definition:?}"
+        );
+        assert_eq!(
+            definition
+                .runtime_failure
+                .assert_value_with("history runtime failure")
+                .reason,
+            "storage_failed"
+        );
+    }
 }

@@ -202,6 +202,10 @@ where
     ) -> Result<CapsuleDestroyed, CapsuleCleanupUnavailable> {
         self.core.cleanup.destroy_or_confirm_absent(exit).await
     }
+
+    async fn salvage_workspace(&self, _run_id: &RunId) -> Result<Option<String>, String> {
+        self.core.cleanup.salvage().await
+    }
 }
 
 pub(super) type FakeAllocator = TestAllocator<ImmediateAllocation>;
@@ -319,7 +323,12 @@ pub(super) fn assert_runtime_failure(result: &TerminalResult, explanation: &str)
     else {
         panic!("runtime failure lost its context: {result:?}");
     };
-    assert_eq!(reason.as_str(), "runtime_failed");
+    let expected = if explanation.contains("run ledger SQLite storage failed") {
+        "storage_failed"
+    } else {
+        "runtime_failed"
+    };
+    assert_eq!(reason.as_str(), expected);
     let primary = context.primary.as_ref().assert_value_with("runtime cause");
     assert!(
         primary.message.as_str().contains(explanation),

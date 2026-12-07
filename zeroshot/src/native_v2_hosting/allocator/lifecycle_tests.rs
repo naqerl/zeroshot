@@ -691,6 +691,7 @@ async fn environment_hooks_prepare_private_homes_without_starting_scripts() {
         portable_processes: false,
         _loss_sender: loss_sender,
         cleanup_turn: Mutex::new(false),
+        retention: OnceLock::new(),
     };
     let allocator = test_allocator(root.path());
     allocator
@@ -759,7 +760,29 @@ fn context_environment_and_private_guidance_reach_every_core_harness() {
                 .base_environment
                 .contains_key("ZEROSHOT_CONTEXT")
         }));
-        assert!(context::agent_context(&admitted, root.path(), None).is_none());
+        assert!(absent.iter().all(|lane| {
+            lane.context.base_environment.contains_key("CARGO_HOME")
+                && lane
+                    .context
+                    .base_environment
+                    .contains_key("CARGO_TARGET_DIR")
+        }));
+        let cache_guidance = context::agent_context(&admitted, root.path(), None)
+            .assert_value()
+            .context();
+        for required in [
+            "`CARGO_HOME`",
+            "`CARGO_TARGET_DIR`",
+            "shared by every node",
+            "outside the delivered workspace",
+            "`medium`",
+            "workspace-wide build of any language may need a larger run size",
+        ] {
+            assert!(
+                cache_guidance.contains(required),
+                "missing {required:?} in {cache_guidance}"
+            );
+        }
         admitted.context_sources = vec![openengine_cluster_testkit::native_v2_source_fixture()];
         let authored = admitted.graph.clone();
         let lanes = allocator

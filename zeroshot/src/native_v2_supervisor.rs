@@ -6,6 +6,7 @@
 //! values remain behind the injected environment and runner ports.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -114,6 +115,9 @@ pub(crate) const SUSPENSION_STEER_RETRY: &str =
 /// a registration grants read-only subscription and is closed after durable output is drained.
 #[async_trait]
 pub trait LiveOutputRegistrar: Send + Sync {
+    /// Publishes a retention ref without depending on a ledger that may be full.
+    async fn record_salvage(&self, _run_id: &RunId, _reference: &str) {}
+
     async fn register(
         &self,
         reference: &ExecutionRef,
@@ -146,6 +150,12 @@ pub enum RunRuntimeExit {
 /// never appends a terminal event before this acknowledgement.
 #[async_trait]
 pub trait RunRuntimeCleanup: Send + Sync {
+    /// Publishes the run-scoped retention ref before the workspace is destroyed.
+    /// `Ok(None)` means there is no new worker commit to retain; `Err` is bounded evidence.
+    async fn salvage(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
     async fn cleanup(&self, exit: RunRuntimeExit) -> Result<(), RuntimeCleanupUnavailable>;
 }
 
@@ -678,6 +688,7 @@ impl NativeV2Supervisor {
         let exit = if succeeded {
             RunRuntimeExit::Completed
         } else {
+            self.record_salvage().await;
             RunRuntimeExit::Failed
         };
         self.cleanup_runtime(exit).await?;
@@ -816,15 +827,63 @@ impl NativeV2Supervisor {
         on_stopped: impl FnOnce(),
     ) -> Result<(), NativeV2SupervisorError> {
         let _turn = self.drive_turn.lock().await;
+        let reason = terminal_failure_reason(cause);
         if let Ok(log) = logging::runtime_failure_log(cause) {
             self.record_failure_logs(vec![log]).await;
         }
         self.runner.close_run(&self.run_id).await;
+        self.record_salvage().await;
         self.cleanup_runtime(RunRuntimeExit::RuntimeLost).await?;
         on_stopped();
-        self.append_runtime_failure("runtime_failed", Vec::new())
+        self.append_runtime_failure(reason, Vec::new())
             .await
             .map(|_| ())
+    }
+
+    /// Retains a worker commit before cleanup destroys the workspace. A failed evidence append
+    /// cannot undo the remote ref, and never replaces the primary terminal cause.
+    async fn record_salvage(&self) -> Option<String> {
+        let cleanup = self.runtime_cleanup.as_ref()?;
+        let reference = match cleanup.salvage().await {
+            Ok(reference) => reference?,
+            Err(cause) => {
+                if let Ok(log) =
+                    logging::error_log(None, format!("Workspace retention failed: {cause}"), None)
+                {
+                    if self.ledger.append(&self.run_id, vec![log]).await.is_err() {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "run {} workspace retention failed: {cause}",
+                            self.run_id.as_str()
+                        );
+                    }
+                }
+                return None;
+            }
+        };
+        if let Some(live) = &self.live_output {
+            live.record_salvage(&self.run_id, &reference).await;
+        }
+        if let Err(error) = self
+            .ledger
+            .append(
+                &self.run_id,
+                vec![RunEvent::WorkspaceSalvaged {
+                    reference: reference.clone(),
+                }],
+            )
+            .await
+        {
+            let message = format!("Workspace retention ref {reference} was not recorded: {error}");
+            let recorded = match logging::error_log(None, message.clone(), None) {
+                Ok(log) => self.ledger.append(&self.run_id, vec![log]).await.is_ok(),
+                Err(_) => false,
+            };
+            if !recorded {
+                eprintln!("run {} {message}", self.run_id.as_str());
+            }
+        }
+        Some(reference)
     }
 
     async fn cleanup_runtime(&self, exit: RunRuntimeExit) -> Result<(), RuntimeCleanupUnavailable> {
@@ -846,6 +905,17 @@ impl NativeV2Supervisor {
     }
 
     // Dispatch and terminalization are kept in the controller companion module.
+}
+
+/// Names the terminal cause without mistaking a provider or verifier failure for storage.
+pub(crate) fn terminal_failure_reason(cause: &str) -> &'static str {
+    if cause.contains("run ledger SQLite storage failed")
+        || cause.contains("run ledger storage is unavailable")
+    {
+        "storage_failed"
+    } else {
+        "runtime_failed"
+    }
 }
 
 fn supervisor_task_error(error: tokio::task::JoinError) -> NativeV2SupervisorError {

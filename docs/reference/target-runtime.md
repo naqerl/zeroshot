@@ -76,6 +76,29 @@ already admitted by their host. The descriptor extension uses its own key so old
 advertisements cannot break unrelated discovery operations. Size is shared by the graph's agents,
 independently of their harness/provider lanes; zeroshot defines no AWS shapes or billing prices.
 
+### Run storage, build cache and sizes
+
+A run's ledger, checkpoint staging and build cache share the run's storage volume. Cargo home and
+target directories are run-scoped, not workspace-scoped: every node receives `CARGO_HOME` and
+`CARGO_TARGET_DIR` under the run's scratch directory, outside the delivered checkout. A build in
+one node is therefore reused by the next, and neither the registry cache nor `target/` can enter
+the PR. They are only names added to the otherwise strict launch-environment allowlist; their
+values point at the existing supervisor-owned scratch area.
+
+A workspace-wide build of any language can outgrow the platform default because a checkout,
+build output and checkpoint staging can coexist. Select a larger documented runtime-plan size when
+the work needs one: `medium` offers 64 GiB disk, `large` 128 GiB, `xl` 256 GiB, `xxl` 512 GiB and
+`xxxl` 1 TiB. The admitted size stays in run status, so a storage failure is attributable even
+after the runtime is gone.
+
+A ledger storage failure reports machine-owned evidence only: the volume mount point (never the
+run's private ledger path), available and total bytes, the three largest direct occupants with
+bounded sizes, and a documented run size derived from the measured need. A permissions or failed
+open is not reported as exhaustion, even when space measurement succeeds. A `SQLITE_FULL` write
+refusal while the volume still reports free bytes names the code and free bytes instead of claiming
+the volume is full. Recovery guidance appears when SQLite reports `SQLITE_FULL` without measured
+free space, a native storage-full error, or zero available bytes.
+
 Official local builds include contributed adapters; Platform and the default target image enable
 only core adapters. See [Harness adapters](../project/harness-adapters.md) for availability and
 provider support.

@@ -241,10 +241,23 @@ pub(super) fn agent_context(
     run_root: &Path,
     inherited: Option<Arc<dyn AgentContextProvider>>,
 ) -> Option<Arc<dyn AgentContextProvider>> {
+    let cache = super::cache::directory(run_root);
+    let size = admitted
+        .runtime
+        .size()
+        .map_or("the admitted run size", |size| size.as_str());
+    let mut guidance = format!(
+        "`CARGO_HOME` and `CARGO_TARGET_DIR` are shared by every node at {} and {}. They live outside the delivered workspace, so builds in one node are reused by the next and never enter the PR. The admitted run size is `{size}`; a workspace-wide build of any language may need a larger run size.\n",
+        cache.join("cargo").display(),
+        cache.join("target").display(),
+    );
     if admitted.context_sources.is_empty() {
-        return inherited;
+        return Some(Arc::new(ContextGuidance {
+            inherited,
+            guidance,
+        }));
     }
-    let mut guidance = String::from(
+    guidance.push_str(
         "Read-only context repositories are available at $ZEROSHOT_CONTEXT. They cannot be modified or pushed. For experiments, copy a repository into $TMPDIR or another location outside the workspace. The workspace is delivered; never copy context repositories into it.\n",
     );
     for source in &admitted.context_sources {

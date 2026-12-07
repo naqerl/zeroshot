@@ -35,6 +35,23 @@ On Windows, detached controllers retain their Ctrl-C and Ctrl-Break protections.
 handler for console close, logoff or system shutdown events, which can terminate them without
 cleanup or a terminal record. Use `zeroshot force-stop` for a cooperative stop on Windows.
 
+## Storage failure and commit retention
+
+A ledger write that cannot succeed stops retrying and reports its storage cause instead of
+pretending the run was lost. The terminal reason is `storage_failed`, distinct from a model,
+provider or verifier failure. Its evidence names the volume mount point, available bytes and the
+largest occupants without exposing the run's private ledger path, and a storage-full cause names a
+larger documented run size and its disk. A permissions or open error is never described as
+exhaustion.
+
+Retention outranks diagnosis and cleanup. Once the worker has produced a commit, a later failure
+first pushes an immutable per-commit anchor `refs/zeroshot/runs/<run-id>-<revision>` and then moves
+the run-scoped `refs/zeroshot/runs/<run-id>` ref to the exact HEAD before the workspace is
+destroyed, and records the run-scoped ref in run metadata as `salvagedRef`. This path never writes the PR
+branch or creates a review: the authored delivery node remains the only writer of the delivered
+branch, so a failed run cannot look delivered. Force-stop and cleanup still release the workspace;
+the ref remains on the source remote.
+
 ## Peer-message delivery
 
 Declared [graph networks](cluster/graph.md#peer-networks) let authorized local agent executions

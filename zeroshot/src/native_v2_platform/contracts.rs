@@ -73,6 +73,11 @@ impl CapsuleDestroyed {
 
 #[async_trait]
 pub trait CapsuleCleanup: Send + Sync {
+    /// Publishes the run-scoped retention ref before destroying the workspace.
+    async fn salvage(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
     async fn destroy_or_confirm_absent(
         &self,
         exit: RunRuntimeExit,
@@ -302,6 +307,11 @@ pub trait CapsuleAllocator: Send + Sync {
         run_id: &RunId,
         exit: RunRuntimeExit,
     ) -> Result<CapsuleDestroyed, CapsuleCleanupUnavailable>;
+
+    /// Publishes the run-scoped retention ref before a controller-reconstructed destroy.
+    async fn salvage_workspace(&self, _run_id: &RunId) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 
     /// Reopen the workspace of an exclusively claimed, provably parked run without
     /// launching workers. The caller keeps the workspace claim through durable suspension.

@@ -255,6 +255,155 @@ impl GitTransport {
         }
     }
 
+    /// Reads one exact run-scoped ref without changing checkout refs.
+    pub async fn read_retention_ref(
+        &self,
+        reference: &str,
+        credential: SourceDeliveryCredential<'_>,
+    ) -> Result<Option<String>, SourceDeliveryError> {
+        if !valid_retention_ref(reference) {
+            return Err(SourceDeliveryError::Rejected);
+        }
+        let output = self
+            .execute(
+                &[
+                    "ls-remote".into(),
+                    "--refs".into(),
+                    "--".into(),
+                    self.remote.clone(),
+                    reference.to_owned().into(),
+                ],
+                credential,
+                self.config.deadline,
+            )
+            .await?
+            .require_success()?;
+        if output.stdout_truncated() || output.stdout().len() > 4096 {
+            return Err(SourceDeliveryError::identity(
+                "Git remote ref observation exceeded its bound",
+            ));
+        }
+        parse_ref(output.stdout(), reference)
+    }
+
+    /// Publishes one exact run-scoped ref and confirms it, never a branch or review.
+    pub async fn push_ref(
+        &self,
+        reference: &str,
+        revision: &str,
+        credential: SourceDeliveryCredential<'_>,
+    ) -> Result<(), SourceDeliveryError> {
+        self.push_ref_with_lease(
+            RetentionPush {
+                reference,
+                revision,
+                expected_old: None,
+            },
+            credential,
+        )
+        .await
+    }
+
+    /// Moves one run-scoped ref only when the remote still holds the observed value.
+    pub async fn push_ref_updating(
+        &self,
+        push: RetentionPush<'_>,
+        credential: SourceDeliveryCredential<'_>,
+    ) -> Result<(), SourceDeliveryError> {
+        self.push_ref_with_lease(push, credential).await
+    }
+
+    async fn push_ref_with_lease(
+        &self,
+        push: RetentionPush<'_>,
+        credential: SourceDeliveryCredential<'_>,
+    ) -> Result<(), SourceDeliveryError> {
+        let RetentionPush {
+            reference,
+            revision,
+            expected_old,
+        } = push;
+        if !valid_retention_ref(reference)
+            || !valid_git_revision(revision)
+            || expected_old.is_some_and(|old| !valid_git_revision(old))
+        {
+            return Err(SourceDeliveryError::Rejected);
+        }
+        let mut arguments = vec!["push".into(), "--porcelain".into(), "--no-verify".into()];
+        if let Some(expected) = expected_old {
+            arguments.push(format!("--force-with-lease={reference}:{expected}").into());
+        }
+        arguments.extend([
+            "--".into(),
+            self.remote.clone(),
+            format!("{revision}:{reference}").into(),
+        ]);
+        let result = self
+            .execute(&arguments, credential, self.config.deadline)
+            .await
+            .and_then(GitCommandOutput::require_success);
+        match result {
+            Ok(_) => {
+                self.confirm_reference(reference, revision, credential)
+                    .await
+            }
+            Err(failure) => {
+                self.record_push_failure(&failure);
+                if failure.cleanup_unconfirmed {
+                    return Err(failure.into());
+                }
+                match self
+                    .confirm_reference(reference, revision, credential)
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.authentication_failed() || error.retryable_operation() => {
+                        Err(error.with_context(failure))
+                    }
+                    Err(error) => Err(failure
+                        .with_context(format!(
+                            "push to ref `{reference}` failed; push confirmation failed: {error}"
+                        ))
+                        .into()),
+                }
+            }
+        }
+    }
+
+    async fn confirm_reference(
+        &self,
+        reference: &str,
+        revision: &str,
+        credential: SourceDeliveryCredential<'_>,
+    ) -> Result<(), SourceDeliveryError> {
+        let output = self
+            .execute(
+                &[
+                    "ls-remote".into(),
+                    "--refs".into(),
+                    "--".into(),
+                    self.remote.clone(),
+                    reference.to_owned().into(),
+                ],
+                credential,
+                self.config.deadline,
+            )
+            .await?
+            .require_success()?;
+        if output.stdout_truncated() || output.stdout().len() > 4096 {
+            return Err(SourceDeliveryError::identity(
+                "Git remote ref observation exceeded its bound",
+            ));
+        }
+        match parse_ref(output.stdout(), reference)? {
+            Some(observed) if observed == revision => Ok(()),
+            observed => Err(SourceDeliveryError::identity(format!(
+                "Git remote ref {reference} expected {revision}; observed {}",
+                observed.as_deref().unwrap_or("absent")
+            ))),
+        }
+    }
+
     pub async fn fetch_exact(
         &self,
         revision: &str,
@@ -639,6 +788,30 @@ pub(crate) const fn object_format(revision: &str) -> &'static str {
     } else {
         "--object-format=sha1"
     }
+}
+
+/// One retention-ref publication; `expected_old` turns it into an observed-value move.
+pub struct RetentionPush<'a> {
+    pub reference: &'a str,
+    pub revision: &'a str,
+    pub expected_old: Option<&'a str>,
+}
+
+fn valid_retention_ref(reference: &str) -> bool {
+    reference
+        .strip_prefix("refs/zeroshot/runs/")
+        .is_some_and(|run| {
+            !run.is_empty()
+                && run.len() <= 128
+                && !run.starts_with('.')
+                && !run.ends_with('.')
+                && !run.ends_with(".lock")
+                && !run.contains("..")
+                && !run.contains("@{")
+                && run
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        })
 }
 
 fn valid_checkout_reference(value: &str) -> bool {
