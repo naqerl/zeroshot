@@ -35,6 +35,7 @@ use profiles::{ResolvedRunProfile, materialize_profile, resolve_run_profile};
 struct SubmissionInput {
     review: Option<crate::native_v2_review::PreparedReview>,
     environment: Option<openengine_cluster_protocol::RuntimeEnvironment>,
+    shared_paths: Option<openengine_cluster_protocol::TargetSharedPathsDiscovery>,
 }
 
 impl SubmissionInput {
@@ -42,6 +43,7 @@ impl SubmissionInput {
         Ok(Self {
             review: None,
             environment: read_run_environment(&run.environment)?,
+            shared_paths: None,
         })
     }
 }
@@ -258,7 +260,27 @@ where
     // Every value sent to the controller is read through this one environment.
     let outbound =
         GitHubTokenScope::new(run.target.is_some(), run.forward_github_token).outbound(&available);
-    let mut params = prepare_submission_with_environment(run, resolved, &outbound, input)?;
+    let SubmissionInput {
+        review,
+        environment,
+        shared_paths,
+    } = input;
+    let mut params = prepare_submission_with_environment(
+        run,
+        resolved,
+        &outbound,
+        SubmissionInput {
+            review,
+            environment,
+            shared_paths: None,
+        },
+    )?;
+    super::build_cache::apply(
+        run,
+        shared_paths.as_ref(),
+        &mut params.intent.environment,
+        &mut params.intent.runtime,
+    )?;
     if run.target.is_none() && matches!(run.input, super::super::RunInput::TaskFrom(_)) {
         review_input::validate_local(&mut params).await?;
     }
@@ -478,9 +500,13 @@ where
         () = detach.as_mut() => return Ok(RunSubmission::Interrupted),
         result = async {
             let resolved = resolve_run_profile(run, context.backend).await?;
-            let input =
+            let mut input =
                 review_input::resolve(run, &resolved, context.backend, context.environment)
                     .await?;
+            input.shared_paths = context
+                .backend
+                .target_shared_paths(run.target.as_deref())
+                .await?;
             prepare_validated_submission_with_environment(
                 run,
                 resolved,

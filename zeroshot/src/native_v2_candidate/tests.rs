@@ -741,6 +741,8 @@ async fn submit_through_cli(
             ),
             // The in-process target has no stored GitHub connection, so the shell token is sent.
             forward_github_token: true,
+            build_cache: Default::default(),
+            cold_nodes: Vec::new(),
         })),
         &context,
         &mut NeverDetach,

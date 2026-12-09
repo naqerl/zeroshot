@@ -58,6 +58,8 @@ pub struct RunEnvironment {
     source_authorization: Arc<SourceAuthorization>,
     requirements: Arc<ConnectionRequirements>,
     resolver: Option<Arc<dyn RunConnectionResolver>>,
+    shared_path_variables: Arc<BTreeSet<EnvironmentVariableName>>,
+    cold_nodes: Arc<BTreeSet<openengine_cluster_protocol::NodeName>>,
 }
 
 impl RunEnvironment {
@@ -71,6 +73,8 @@ impl RunEnvironment {
             source_authorization: Arc::new(SourceAuthorization::Legacy),
             requirements: Arc::default(),
             resolver: None,
+            shared_path_variables: Arc::default(),
+            cold_nodes: Arc::default(),
         }
     }
 
@@ -166,6 +170,8 @@ impl RunEnvironment {
             source_authorization: Arc::new(admission.source),
             requirements: Arc::new(admission.requirements),
             resolver,
+            shared_path_variables: admission.shared_path_variables,
+            cold_nodes: admission.cold_nodes,
         })
     }
 
@@ -292,7 +298,26 @@ impl RunEnvironment {
         &self,
         binding: &NodeRuntimeBinding,
     ) -> Result<ResolvedEnvironment, RunEnvironmentError> {
-        let resolved = self.resolve_snapshot(binding).await?;
+        self.resolve_at(binding, false).await
+    }
+
+    /// Resolve one node's environment, dropping only client-authored shared-path variables for a
+    /// node the admitted plan marks cold. Operator overrides are never in that client-authored set.
+    pub(crate) async fn resolve_for_node(
+        &self,
+        node: &openengine_cluster_protocol::NodeName,
+        binding: &NodeRuntimeBinding,
+    ) -> Result<ResolvedEnvironment, RunEnvironmentError> {
+        let cold = self.cold_nodes.contains(node);
+        self.resolve_at(binding, cold).await
+    }
+
+    async fn resolve_at(
+        &self,
+        binding: &NodeRuntimeBinding,
+        cold: bool,
+    ) -> Result<ResolvedEnvironment, RunEnvironmentError> {
+        let resolved = self.resolve_snapshot(binding, cold).await?;
         let dynamic = self.requires_refresh(binding);
         if !dynamic {
             return Ok(resolved);
@@ -302,6 +327,7 @@ impl RunEnvironment {
             Arc::new(NodeEnvironmentRefresh {
                 environment: self.clone(),
                 binding: binding.clone(),
+                cold,
             }),
         ))
     }
@@ -322,6 +348,7 @@ impl RunEnvironment {
     async fn resolve_snapshot(
         &self,
         binding: &NodeRuntimeBinding,
+        cold: bool,
     ) -> Result<ResolvedEnvironment, RunEnvironmentError> {
         let requirements = declared_requirements(binding.declared_connections());
         let resolved = self.resolve_requirements(requirements).await?;
@@ -343,6 +370,11 @@ impl RunEnvironment {
         let resolved = ResolvedEnvironment::exact(binding, values)
             .map_err(|_| RunEnvironmentError::InvalidPlan)?;
         let resolved = resolved.with_variables(self.variables.as_ref());
+        let resolved = if cold {
+            resolved.without_variables(self.shared_path_variables.as_ref())
+        } else {
+            resolved
+        };
         if matches!(binding, NodeRuntimeBinding::GitDelivery { .. }) {
             Ok(resolved.with_source_git_credentials(self.resolve_git_source().await?))
         } else {
@@ -465,6 +497,8 @@ struct EnvironmentAdmission {
     requirements: ConnectionRequirements,
     variables: Arc<BTreeMap<EnvironmentVariableName, String>>,
     source: SourceAuthorization,
+    shared_path_variables: Arc<BTreeSet<EnvironmentVariableName>>,
+    cold_nodes: Arc<BTreeSet<openengine_cluster_protocol::NodeName>>,
 }
 
 impl EnvironmentAdmission {
@@ -473,6 +507,13 @@ impl EnvironmentAdmission {
             requirements: run_connection_requirements(runtime, definition),
             variables: runtime_variables(definition),
             source: SourceAuthorization::Legacy,
+            shared_path_variables: Arc::new(
+                runtime
+                    .shared_path()
+                    .map(|admission| admission.variables.clone())
+                    .unwrap_or_default(),
+            ),
+            cold_nodes: Arc::new(runtime.cold_nodes().clone()),
         }
     }
 
@@ -552,6 +593,7 @@ fn declared_requirements(
 struct NodeEnvironmentRefresh {
     environment: RunEnvironment,
     binding: NodeRuntimeBinding,
+    cold: bool,
 }
 
 #[async_trait]
@@ -559,7 +601,7 @@ impl RuntimeEnvironmentRefresh for NodeEnvironmentRefresh {
     async fn refresh(&self) -> Result<ResolvedEnvironment, EnvironmentRefreshError> {
         let resolved = self
             .environment
-            .resolve_snapshot(&self.binding)
+            .resolve_snapshot(&self.binding, self.cold)
             .await
             .map_err(EnvironmentRefreshError::from)?;
         Ok(with_environment_refresh(resolved, Arc::new(self.clone())))

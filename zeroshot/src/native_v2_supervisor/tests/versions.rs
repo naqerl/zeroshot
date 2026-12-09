@@ -86,6 +86,7 @@ async fn force_stop_before_or_during_initialization_keeps_one_first_version_reco
             messages,
             [
                 concat!("Zeroshot version: ", env!("CARGO_PKG_VERSION")),
+                "Build cache: off reason=not-advertised",
                 "Run failed: force_stopped",
             ],
             "concurrent initialization: {concurrent}"

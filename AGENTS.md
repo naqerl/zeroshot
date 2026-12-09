@@ -541,6 +541,12 @@ with `npm i -g @the-open-engine-company/zeroshot` or build `zeroshot` with Cargo
   an owned catalog; local/direct serve offers `host`, while private capsules preserve their externally admitted size.
   Request identity stays on the original request so mutable catalog changes cannot invalidate an
   exact replay. Machine resources and lane costs remain target-owned, outside runtime plans.
+- An optional `openengine.shared-paths/v1` target extension advertises absolute durable roots,
+  never toolchain names. The client turns one repository path into `CARGO_TARGET_DIR`, `GOCACHE`
+  and `npm_config_cache` as ordinary declared environment variables; `CARGO_HOME`, the capsule
+  allowlist and the admitted environment stay unchanged. `RuntimePlan.coldNodes` drops only the
+  exact client-authored names for a node, and `RuntimePlan.sharedPath` carries that admission for
+  every placement. The host owns mounting, quota, eviction and its own report line.
 - Runtime selection requires caller-authored `harness`, `provider`, and `model` values.
 - The run-level `harness`/`provider` pair is the default lane. An agent node binding may carry a
   typed `lane` override (`RuntimeLane`); `git_delivery` bindings cannot. Candidates build one

@@ -363,6 +363,8 @@ fn test_run_command() -> RunCommand {
         validate_only: false,
         submission_key: None,
         forward_github_token: false,
+        build_cache: Default::default(),
+        cold_nodes: Vec::new(),
     }
 }
 

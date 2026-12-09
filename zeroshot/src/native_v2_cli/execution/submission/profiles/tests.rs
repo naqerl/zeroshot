@@ -153,6 +153,8 @@ async fn wave6_cli_contract_remote_profile_resolution_preserves_selector_and_pay
         validate_only: false,
         submission_key: None,
         forward_github_token: false,
+        build_cache: Default::default(),
+        cold_nodes: Vec::new(),
     };
 
     let resolved = resolve_run_profile(&run, &backend).await.assert_value();

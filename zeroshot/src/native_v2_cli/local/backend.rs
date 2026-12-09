@@ -613,6 +613,8 @@ impl LocalCliBackend {
             .map_err(|error| NativeV2CliError::Usage(error.to_string()))?;
         let mut native_environment =
             native_forge::capture_native_environment(&self.current_directory)?;
+        let previous_shared_path = recovery.submission.runtime.shared_path().cloned();
+        let previous_cold_nodes = recovery.submission.runtime.cold_nodes().clone();
         let mut submission = recovery.submission.clone();
         if let Some(runtime) = &params.runtime {
             submission.runtime = admit_resume_runtime(
@@ -633,6 +635,15 @@ impl LocalCliBackend {
                 params.github_token.is_some(),
             )?;
         }
+        let local_root = self
+            .local_shared_paths()
+            .and_then(|paths| paths.repository().map(|path| path.root.clone()));
+        crate::native_v2_cli::execution::build_cache::reconcile_resume(
+            &mut submission,
+            local_root.as_deref(),
+            previous_shared_path.as_ref(),
+            Some(&previous_cold_nodes),
+        )?;
         let store = LocalConnectionStore::new(self.state_root.clone());
         let mut connections = params.connections.clone();
         native_forge::fill_missing(
@@ -682,11 +693,36 @@ impl LocalCliBackend {
     }
 }
 
+impl LocalCliBackend {
+    /// The local reference host keeps one durable repository cache under its own state root.
+    fn local_shared_paths(
+        &self,
+    ) -> Option<openengine_cluster_protocol::TargetSharedPathsDiscovery> {
+        let root = self.state_root.join("shared-paths").join("repository");
+        std::fs::create_dir_all(&root).ok()?;
+        let root = root.to_str()?.to_owned();
+        use openengine_cluster_protocol::{SharedPath, SharedPathScope};
+        let path = SharedPath::new(SharedPathScope::Repository, root, None).ok()?;
+        openengine_cluster_protocol::TargetSharedPathsDiscovery::new(vec![path]).ok()
+    }
+}
+
 #[async_trait]
 impl NativeV2CliBackend for LocalCliBackend {
     type Watch = ChannelSubscription<CliRunWatchEventNotification>;
     type Logs = ChannelSubscription<RunLogEventNotification>;
     type Attach = ChannelSubscription<RunAttachEventNotification>;
+
+    async fn target_shared_paths(
+        &self,
+        target: Option<&str>,
+    ) -> Result<Option<openengine_cluster_protocol::TargetSharedPathsDiscovery>, NativeV2CliError>
+    {
+        require_local(target)?;
+        Ok(self.local_shared_paths().or_else(|| {
+            openengine_cluster_protocol::TargetSharedPathsDiscovery::new(Vec::new()).ok()
+        }))
+    }
 
     async fn resolve_review(
         &self,

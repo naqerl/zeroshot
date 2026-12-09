@@ -197,9 +197,11 @@ impl NativeV2PlatformController {
         start: &mut PreparationStart,
     ) -> Result<(), NativeV2PlatformError> {
         self.observability.track_runtime(&start.stored.snapshot)?;
+        let admitted_runtime = start.stored.admitted.runtime.clone();
         crate::native_v2_supervisor::logging::record_run_version(
             self.ledger.as_ref(),
             &mut start.stored,
+            Some(&admitted_runtime),
         )
         .await?;
         if let Some(resume) = &start.resume {

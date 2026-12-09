@@ -340,6 +340,8 @@ pub(crate) fn judge_runtime(
         workspace_checkpoints: source.workspace_checkpoints,
         active_memory: source.active_memory.clone(),
         global_agents,
+        cold_nodes: Default::default(),
+        shared_path: None,
         nodes,
     };
     crate::native_v2_admission::validate_global_agents(&runtime).map_err(|error| {

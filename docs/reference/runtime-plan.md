@@ -30,6 +30,8 @@ independent of a provider's context window and the selected run size.
 | `provider` | Yes      | Provider of the default lane, supported by the selected harness                    |
 | `size`     | No       | Target-owned size identifier. Omit it to use the target's default.                 |
 | `nodes`    | Yes      | Object mapping each executable graph node name to a [node binding](#node-bindings) |
+| `coldNodes` | No      | Bounded node names launched without the client's shared build-cache variables       |
+| `sharedPath` | No     | Client-authored shared-path admission; values still travel only in the environment  |
 
 Local runs offer `host`, which uses the current machine's CPU, memory and storage; local
 validation checks the same catalog as execution. Other targets advertise their own identifiers,
@@ -66,6 +68,31 @@ window, output limit, session scope, and connections are chosen per node.
 `size` is a run-level resource class. zeroshot records it with the run and reports it in run
 status. Use `zeroshot target sizes NAME` to list a named target's sizes. See
 [discovery and sizes](target-runtime.md#discovery-and-sizes).
+
+## Shared build-cache paths
+
+A target may advertise absolute durable directories through
+[`openengine.shared-paths/v1`](target-runtime.md#shared-paths). For a `repository`-scoped path the
+client sets exactly `CARGO_TARGET_DIR`, `GOCACHE` and `npm_config_cache` to fixed subdirectories of
+that root. These are ordinary declared `RuntimeEnvironment.variables`; the host never derives,
+computes or rewrites a toolchain name. `CARGO_HOME`, `PATH`, `TMPDIR`, `ZEROSHOT_TOOLS` and every
+other reserved name are unchanged, and `CARGO_HOME` is deliberately not set.
+
+The CLI flag `--build-cache=cold` sets no client variable for any node. A repeatable
+`--cold-node NAME` launches just that node without them; names must match the plan's own nodes.
+Operator values from `--environment` always win, so a toolchain the operator already configured is
+simply not pointed at the shared path. The `sharedPath` field records the client-authored root and
+the variable names it actually set, so cold-node filtering and the log line never guess from values.
+
+The client writes one system log line before the first node:
+
+```text
+Build cache: shared root=/var/cache/zeroshot/repository tools=cargo,npm cold-nodes=verify
+Build cache: off reason=inside-workspace
+```
+
+A local run refuses a cache root inside its workspace. A cache hit is never delivery evidence:
+builds must reproduce the same delivered tree from zero.
 
 `nodes` keys are graph node names: 1 to 128 bytes matching `[A-Za-z_][A-Za-z0-9_.-]*`.
 

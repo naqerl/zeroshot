@@ -791,3 +791,107 @@ fn request_marker_is_an_independent_exact_discovery_capability() {
         assert!(serde_json::from_value::<TargetDiscoveryDocument>(value).is_err());
     }
 }
+
+#[test]
+fn shared_paths_round_trip_and_ignore_unknown_scopes() {
+    let discovered = TargetDiscoveryDocument::direct(TargetAuthentication::None).with_shared_paths(
+        TargetSharedPathsDiscovery::new(vec![
+            SharedPath::new(
+                SharedPathScope::Repository,
+                "/var/cache/zeroshot/repository",
+                Some(8 * 1024 * 1024),
+            )
+            .assert_value(),
+        ])
+        .assert_value(),
+    );
+    let mut wire = serde_json::to_value(&discovered).assert_value();
+    assert_eq!(
+        wire.pointer("/extensions/shared_paths/kind")
+            .and_then(serde_json::Value::as_str),
+        Some(SHARED_PATHS_KIND)
+    );
+    assert_eq!(
+        serde_json::from_value::<TargetDiscoveryDocument>(wire.clone()).assert_value(),
+        discovered
+    );
+    wire["extensions"]["shared_paths"]["paths"][0]["scope"] = serde_json::json!("organization");
+    let decoded = serde_json::from_value::<TargetDiscoveryDocument>(wire).assert_value();
+    assert!(
+        decoded
+            .extensions
+            .shared_paths
+            .as_ref()
+            .is_none_or(|paths| paths.repository().is_none())
+    );
+}
+
+#[test]
+fn malformed_shared_paths_degrade_to_nothing_durable() {
+    let base = serde_json::to_value(TargetDiscoveryDocument::direct(TargetAuthentication::None))
+        .assert_value();
+    for root in [
+        "relative/path",
+        "/",
+        "/has//empty",
+        "/has/../parent",
+        "/has space",
+    ] {
+        let mut wire = base.clone();
+        wire["extensions"] = serde_json::json!({
+            "shared_paths": {"kind": SHARED_PATHS_KIND, "paths": [{"scope": "repository", "root": root}]}
+        });
+        let decoded = serde_json::from_value::<TargetDiscoveryDocument>(wire).assert_value();
+        assert!(decoded.extensions.shared_paths.is_none(), "{root}");
+    }
+}
+
+#[test]
+fn client_reports_only_toolchains_actually_pointed_at_the_path() {
+    use crate::EnvironmentVariableName;
+    let admission = SharedPathAdmission::shared(
+        "/var/cache/zeroshot/repository",
+        [EnvironmentVariableName::new("CARGO_TARGET_DIR").assert_value()]
+            .into_iter()
+            .collect(),
+    );
+    let report = SharedPathClientReport {
+        admission: Some(admission),
+        cold_nodes: vec![crate::NodeName::new("verify").assert_value()],
+    };
+    assert_eq!(
+        report.to_string(),
+        "Build cache: shared root=/var/cache/zeroshot/repository tools=cargo cold-nodes=verify"
+    );
+    let cold = SharedPathClientReport {
+        admission: Some(SharedPathAdmission::cold("inside-workspace")),
+        cold_nodes: Vec::new(),
+    };
+    assert_eq!(cold.to_string(), "Build cache: off reason=inside-workspace");
+}
+
+#[test]
+fn client_build_cache_report_always_fits_one_safe_log_line() {
+    use crate::EnvironmentVariableName;
+    let root = format!("/{}", "r".repeat(MAX_SHARED_PATH_ROOT_BYTES - 1));
+    let admission = SharedPathAdmission::shared(
+        root,
+        [
+            EnvironmentVariableName::new("CARGO_TARGET_DIR").assert_value(),
+            EnvironmentVariableName::new("GOCACHE").assert_value(),
+            EnvironmentVariableName::new("npm_config_cache").assert_value(),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let report = SharedPathClientReport {
+        admission: Some(admission),
+        cold_nodes: (0..4_096)
+            .map(|index| crate::NodeName::new(format!("node-{index}")).assert_value())
+            .collect(),
+    };
+    let line = report.bounded_line(16 * 1024);
+    assert!(line.len() <= 16 * 1024);
+    assert!(line.starts_with("Build cache: shared root=/"));
+    assert!(line.ends_with(" [truncated]"));
+}
